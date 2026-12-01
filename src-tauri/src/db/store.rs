@@ -431,9 +431,9 @@ impl Store {
                     slot_index = excluded.slot_index,
                     user_id = excluded.user_id,
                     dc_id = excluded.dc_id,
-                    display_name = excluded.display_name,
-                    username = excluded.username,
-                    phone_masked = excluded.phone_masked,
+                    display_name = COALESCE(excluded.display_name, accounts.display_name),
+                    username = COALESCE(excluded.username, accounts.username),
+                    phone_masked = COALESCE(excluded.phone_masked, accounts.phone_masked),
                     last_synced_at = COALESCE(excluded.last_synced_at, accounts.last_synced_at)",
             )?;
 
@@ -1051,6 +1051,66 @@ mod tests {
             .expect("get watermark")
             .expect("watermark preserved");
         assert_eq!(stored_wm.last_exported_msg_id, 250);
+    }
+
+    #[test]
+    fn upsert_accounts_preserves_cached_profile_fields_when_new_values_are_none() {
+        let store = Store::open_in_memory().expect("open store");
+        store
+            .upsert_clients(&[sample_client("client_1", "portable/tdata")])
+            .expect("upsert client");
+
+        let mut initial = sample_account("acc_1", "client_1", 0, 10001);
+        initial.last_synced_at = Some(1_700_000_100);
+        store
+            .upsert_accounts("client_1", &[initial])
+            .expect("seed account profile");
+
+        // Re-scan produces None for profile metadata fields.
+        let rescan_none = AccountSlot {
+            id: "acc_1".to_string(),
+            client_id: "client_1".to_string(),
+            slot_index: 0,
+            user_id: 10001,
+            dc_id: 5,
+            display_name: None,
+            username: None,
+            phone_masked: None,
+            last_synced_at: None,
+        };
+        store
+            .upsert_accounts("client_1", &[rescan_none])
+            .expect("upsert rescan accounts");
+
+        let listed = store.list_clients().expect("list clients");
+        assert_eq!(listed[0].accounts.len(), 1);
+        let acc = &listed[0].accounts[0];
+        assert_eq!(acc.display_name.as_deref(), Some("Alice"));
+        assert_eq!(acc.username.as_deref(), Some("alice_dev"));
+        assert_eq!(acc.phone_masked.as_deref(), Some("+1000***0001"));
+        assert_eq!(acc.last_synced_at, Some(1_700_000_100));
+
+        // Explicit new profile values (e.g. from get_me) still update cached fields.
+        let updated = AccountSlot {
+            id: "acc_1".to_string(),
+            client_id: "client_1".to_string(),
+            slot_index: 0,
+            user_id: 10001,
+            dc_id: 5,
+            display_name: Some("Bob".to_string()),
+            username: Some("bob_dev".to_string()),
+            phone_masked: Some("+1000***0002".to_string()),
+            last_synced_at: Some(1_700_000_200),
+        };
+        store
+            .upsert_accounts("client_1", &[updated])
+            .expect("update account profile");
+        let listed2 = store.list_clients().expect("list clients after update");
+        let acc2 = &listed2[0].accounts[0];
+        assert_eq!(acc2.display_name.as_deref(), Some("Bob"));
+        assert_eq!(acc2.username.as_deref(), Some("bob_dev"));
+        assert_eq!(acc2.phone_masked.as_deref(), Some("+1000***0002"));
+        assert_eq!(acc2.last_synced_at, Some(1_700_000_200));
     }
 
     #[test]

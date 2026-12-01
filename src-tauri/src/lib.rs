@@ -1,6 +1,8 @@
 pub mod db;
+pub mod discovery;
 pub mod error;
 pub mod models;
+pub mod telegram;
 
 use tracing_subscriber::EnvFilter;
 

@@ -54,6 +54,14 @@ windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[dev-dependencies]
+grammers-crypto = "0.12"
+md-5 = "0.10"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac", "sha2"] }
+sha1 = "0.10"
+sha2 = "0.10"
+tempfile = "3.27"
+
 # Upstream hermes-tdata 0.2.1 depends on grammers-crypto 0.10.0, which fails to compile
 # when unified with glass_pumpkin 2.0.0 pulled by grammers-crypto 0.12.0 (SemVer break
 # from 2.0.0-rc0). Patching hermes-tdata 0.2.1 to use grammers-crypto 0.12 resolves it.
