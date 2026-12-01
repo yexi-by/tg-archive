@@ -217,7 +217,7 @@ fn find_next_url_boundary(s: &str) -> usize {
                 return 0;
             }
             let prefix = &slice[..scheme_start];
-            if is_completed_url_prefix(prefix) {
+            if is_completed_url_prefix(prefix, scheme) {
                 return scheme_start;
             }
         }
@@ -228,9 +228,67 @@ fn find_next_url_boundary(s: &str) -> usize {
     ws_end
 }
 
-fn is_completed_url_prefix(prefix: &str) -> bool {
-    if find_userinfo_separator(prefix).is_some() {
-        return true;
+fn is_multi_url_boundary_char(c: char) -> bool {
+    matches!(
+        c,
+        ',' | '|' | ';' | ')' | ']' | '>' | '"' | '\'' | '`' | '}' | '='
+    ) || (!c.is_ascii() && !c.is_alphanumeric())
+}
+
+fn is_multi_url_end_char(c: char) -> bool {
+    is_multi_url_boundary_char(c) || matches!(c, '(' | '[' | '<' | '{')
+}
+
+fn is_completed_authority_trailing(
+    host: &str,
+    port: Option<u16>,
+    trailing: &str,
+    scheme: &str,
+) -> bool {
+    if trailing.is_empty() || trailing == ":" {
+        return false;
+    }
+    let explicit = looks_like_explicit_host(host);
+    if let Some(first) = trailing.chars().next()
+        && (is_multi_url_boundary_char(first) || !first.is_ascii())
+        && trailing.ends_with(|c: char| is_multi_url_end_char(c) || !c.is_ascii())
+    {
+        return explicit || port.is_some() || scheme.len() >= 2;
+    }
+    if trailing.starts_with(['/', '?', '#']) {
+        if explicit {
+            return true;
+        }
+        let ends_with_sep = trailing.ends_with(is_multi_url_end_char)
+            || (trailing.chars().any(|c| !c.is_ascii() && !c.is_alphanumeric())
+                && trailing.ends_with(|c: char| !c.is_ascii()));
+        if ends_with_sep {
+            return port.is_some() || scheme.len() >= 2;
+        }
+        return port.is_some() && trailing.contains(['?', '=']);
+    }
+    if port.is_some()
+        && let Some(after_colon) = trailing.strip_prefix(':')
+        && after_colon.starts_with(|c: char| c.is_ascii_alphabetic())
+    {
+        let after_word = after_colon
+            .trim_start_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+        if !after_word.is_empty()
+            && after_word.ends_with(|c: char| is_multi_url_end_char(c) || !c.is_ascii())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_completed_url_prefix(prefix: &str, scheme: &str) -> bool {
+    if let Some(at_idx) = find_userinfo_separator(prefix) {
+        let after_at = &prefix[at_idx + 1..];
+        if let Some((host, port, consumed)) = parse_leading_host_and_port(after_at) {
+            return is_completed_authority_trailing(host, port, &after_at[consumed..], scheme);
+        }
+        return false;
     }
     let Some((host, port, consumed)) = parse_leading_host_and_port(prefix) else {
         return false;
@@ -238,16 +296,16 @@ fn is_completed_url_prefix(prefix: &str) -> bool {
     if consumed == prefix.len() {
         return false;
     }
-    let trailing = &prefix[consumed..];
-    if trailing == ":" {
-        return false;
-    }
-    if looks_like_explicit_host(host) {
-        return true;
-    }
-    port.is_some()
-        && (trailing.starts_with(|c: char| !matches!(c, '/' | ':'))
-            || trailing.contains(['?', '=']))
+    is_completed_authority_trailing(host, port, &prefix[consumed..], scheme)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct CandidateScore {
+    no_query_eq: bool,
+    authority_strength: u8,
+    no_delim_in_before: bool,
+    no_trailing_ascii_authority_at: bool,
+    reverse_at_idx: std::cmp::Reverse<usize>,
 }
 
 fn find_userinfo_separator(token: &str) -> Option<usize> {
@@ -255,75 +313,115 @@ fn find_userinfo_separator(token: &str) -> Option<usize> {
         return None;
     }
 
-    let first_delim = token.find(['/', '?', '#']);
-    let head = match first_delim {
-        Some(idx) => &token[..idx],
-        None => token,
-    };
+    let mut best: Option<(CandidateScore, usize)> = None;
 
-    if head.contains('@')
-        && let Some(at_idx) = select_at_in_slice(head, 0, false, '/')
-    {
-        return Some(at_idx);
-    }
-
-    let delim_idx = first_delim?;
-    let delim_char = token.as_bytes()[delim_idx] as char;
-    let head_had_numeric_pass = if head.contains('@') {
-        false
-    } else {
-        match parse_leading_host_and_port(head) {
-            Some((_, _, consumed)) if consumed < head.len() => return None,
-            Some((host, Some(_), _)) if !looks_like_explicit_host(host) => true,
-            Some(_) => return None,
-            None => false,
+    for (at_idx, _) in token.match_indices('@') {
+        if at_idx == 0 {
+            continue;
         }
-    };
-
-    let tail = &token[delim_idx + 1..];
-    select_at_in_slice(tail, delim_idx + 1, head_had_numeric_pass, delim_char)
-}
-
-fn select_at_in_slice(
-    slice: &str,
-    base_offset: usize,
-    head_had_numeric_pass: bool,
-    delim_char: char,
-) -> Option<usize> {
-    let mut fallback = None;
-
-    for (rel_at, _) in slice.match_indices('@') {
-        let after_at = &slice[rel_at + 1..];
+        let after_at = &token[at_idx + 1..];
         let Some((host, port, consumed)) = parse_leading_host_and_port(after_at) else {
             continue;
         };
 
-        if head_had_numeric_pass {
-            let before_at = &slice[..rel_at];
-            let valid_target = port.is_some()
-                || (looks_like_explicit_host(host)
-                    && delim_char == '/'
-                    && !before_at.contains(['?', '=']));
-            if !valid_target {
-                continue;
-            }
+        if !is_eligible_candidate(token, at_idx, host, port) {
+            continue;
         }
+
+        let before = &token[..at_idx];
+        let no_query_eq = !(before.contains('?') && before.contains('='));
+        let authority_strength = authority_strength(host, port);
+        let no_delim_in_before = !before.contains(['/', '?', '#']);
 
         let after_host = &after_at[consumed..];
-        let at_idx = base_offset + rel_at;
-        let is_decisive = !after_host.contains('@')
-            || after_host.chars().next().is_some_and(|c| !c.is_ascii())
-            || looks_like_explicit_host(host)
-            || port.is_some();
+        let authority_tail = match after_host.find(['/', '?', '#']) {
+            Some(idx) => &after_host[..idx],
+            None => after_host,
+        };
+        let ascii_prefix = match authority_tail.find(|c: char| !c.is_ascii()) {
+            Some(idx) => &authority_tail[..idx],
+            None => authority_tail,
+        };
+        let no_trailing_ascii_authority_at = !ascii_prefix.contains('@');
 
-        if is_decisive {
-            return Some(at_idx);
+        let score = CandidateScore {
+            no_query_eq,
+            authority_strength,
+            no_delim_in_before,
+            no_trailing_ascii_authority_at,
+            reverse_at_idx: std::cmp::Reverse(at_idx),
+        };
+
+        if best.is_none_or(|(best_score, _)| score > best_score) {
+            best = Some((score, at_idx));
         }
-
-        fallback = Some(at_idx);
     }
 
-    fallback
+    best.map(|(_, at_idx)| at_idx)
+}
+
+fn is_eligible_candidate(token: &str, at_idx: usize, host: &str, port: Option<u16>) -> bool {
+    let before = &token[..at_idx];
+    let Some(delim_idx) = before.find(['/', '?', '#']) else {
+        return true;
+    };
+
+    let prefix = &before[..delim_idx];
+    let delim = before.as_bytes()[delim_idx] as char;
+    let rest_before = &before[delim_idx..];
+
+    let Some((prefix_h, prefix_p, consumed)) = parse_leading_host_and_port(prefix) else {
+        return true;
+    };
+    if consumed < prefix.len() {
+        return true;
+    }
+
+    match delim {
+        '#' => port.is_some(),
+        '?' => !rest_before.contains('=') && port.is_some(),
+        '/' => {
+            if rest_before.contains('?') {
+                !rest_before.contains('=') && port.is_some()
+            } else {
+                port.is_some()
+                    || (prefix_p.is_some()
+                        && !looks_like_explicit_host(prefix_h)
+                        && looks_like_explicit_host(host))
+            }
+        }
+        _ => false,
+    }
+}
+
+fn authority_strength(host: &str, port: Option<u16>) -> u8 {
+    match (looks_like_explicit_host(host), port.is_some()) {
+        (true, true) => 3,
+        (false, true) => 2,
+        (true, false) => 1,
+        (false, false) => 0,
+    }
+}
+
+fn is_valid_bracketed_ipv6(ipv6: &str) -> bool {
+    let addr = match ipv6.split_once('%') {
+        Some((addr_part, zone_part)) => {
+            if zone_part.is_empty()
+                || !zone_part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            {
+                return false;
+            }
+            addr_part
+        }
+        None => ipv6,
+    };
+
+    addr.bytes().filter(|&b| b == b':').count() >= 2
+        && addr
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.'))
 }
 
 fn parse_leading_host_and_port(s: &str) -> Option<(&str, Option<u16>, usize)> {
@@ -334,12 +432,7 @@ fn parse_leading_host_and_port(s: &str) -> Option<(&str, Option<u16>, usize)> {
     let (host, after_host_idx) = if s.starts_with('[') {
         let close = s.find(']')?;
         let ipv6 = &s[1..close];
-        if ipv6.is_empty()
-            || !ipv6.contains(':')
-            || !ipv6
-                .chars()
-                .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.' | '%'))
-        {
+        if !is_valid_bracketed_ipv6(ipv6) {
             return None;
         }
         (&s[..=close], close + 1)
@@ -369,7 +462,7 @@ fn parse_leading_host_and_port(s: &str) -> Option<(&str, Option<u16>, usize)> {
         if digit_end > 0 {
             let port = parse_port(&after_colon[..digit_end])?;
             let consumed = after_host_idx + 1 + digit_end;
-            if !is_valid_authority_boundary(&s[consumed..]) {
+            if !is_valid_authority_boundary(&s[consumed..], true) {
                 return None;
             }
             return Some((host, Some(port), consumed));
@@ -381,27 +474,43 @@ fn parse_leading_host_and_port(s: &str) -> Option<(&str, Option<u16>, usize)> {
         return None;
     }
 
-    if !is_valid_authority_boundary(rest) {
+    if !is_valid_authority_boundary(rest, false) {
         return None;
     }
 
     Some((host, None, after_host_idx))
 }
 
-fn is_valid_authority_boundary(after: &str) -> bool {
+fn is_valid_authority_boundary(after: &str, has_port: bool) -> bool {
     let Some(next) = after.chars().next() else {
         return true;
     };
     let tail = &after[next.len_utf8()..];
     match next {
-        ':' => tail.is_empty() || tail.starts_with(char::is_whitespace),
+        ':' => {
+            if tail.is_empty() || tail.starts_with(char::is_whitespace) {
+                return true;
+            }
+            if !has_port {
+                return false;
+            }
+            if tail.starts_with(|c: char| !c.is_ascii()) {
+                return true;
+            }
+            if tail.starts_with(|c: char| c.is_ascii_alphabetic()) {
+                let after_word = tail.trim_start_matches(|c: char| {
+                    c.is_ascii_alphanumeric() || matches!(c, '_' | '-')
+                });
+                return !after_word.starts_with('@');
+            }
+            false
+        }
         '.' | ']' => !tail.starts_with(|c: char| c.is_ascii_alphanumeric()),
         '@' | '-' | '_' | '[' => false,
         c if c.is_ascii_alphanumeric() => false,
         c if c.is_whitespace() || !c.is_ascii() => true,
-        '/' | '?' | '#' | ')' | '>' | '!' | '"' | '\'' | ',' | ';' | '}' | '&' | '=' | '`' => {
-            true
-        }
+        '/' | '?' | '#' | ')' | '>' | '!' | '"' | '\'' | ',' | ';' | '|' | '}' | '&' | '='
+        | '`' => true,
         _ => false,
     }
 }
@@ -662,6 +771,474 @@ mod tests {
 
         for (input, expected) in cases {
             assert_eq!(sanitize_error_message(input), expected, "input: {input}");
+        }
+    }
+
+    #[test]
+    fn redacts_exhaustive_85_matrix_cases() {
+        let cases = [
+            // Iter 1 Basic (1-3)
+            (
+                "failed via socks5://alice:secret123@127.0.0.1:1080 and http://bob:pw@proxy.local:8080/connect",
+                "failed via socks5://***@127.0.0.1:1080 and http://***@proxy.local:8080/connect",
+            ),
+            (
+                "connection refused on https://user:token@10.0.0.2:8443",
+                "connection refused on https://***@10.0.0.2:8443",
+            ),
+            (
+                "direct endpoint https://example.org:443/path",
+                "direct endpoint https://example.org:443/path",
+            ),
+            // Challenge 1 (Sub-delims, 4-11)
+            (
+                "socks5://alice:supersecret@127.0.0.1:10808",
+                "socks5://***@127.0.0.1:10808",
+            ),
+            (
+                "socks5://alice:p@ssw0rd@127.0.0.1:10808",
+                "socks5://***@127.0.0.1:10808",
+            ),
+            (
+                "http://alice:p'w@proxy.example.com:8080",
+                "http://***@proxy.example.com:8080",
+            ),
+            (
+                "socks5://alice:p)w@127.0.0.1:10808",
+                "socks5://***@127.0.0.1:10808",
+            ),
+            (
+                "socks5://alice:p/w@127.0.0.1:10808",
+                "socks5://***@127.0.0.1:10808",
+            ),
+            (
+                "https://alice:p?w@proxy.example.com:8443",
+                "https://***@proxy.example.com:8443",
+            ),
+            (
+                "http://alice:p#w@proxy.example.com:8080",
+                "http://***@proxy.example.com:8080",
+            ),
+            (
+                r#"http://alice:p"w@proxy.example.com:8080"#,
+                "http://***@proxy.example.com:8080",
+            ),
+            // Iter 2-3 Wrappers & CJK (12-26)
+            (
+                "proxy error (http://alice:pw@127.0.0.1:10808): connection refused",
+                "proxy error (http://***@127.0.0.1:10808): connection refused",
+            ),
+            (
+                "failed for [http://alice:pw@127.0.0.1:10808]: timeout",
+                "failed for [http://***@127.0.0.1:10808]: timeout",
+            ),
+            (
+                "failed for <http://alice:pw@127.0.0.1:10808>: timeout",
+                "failed for <http://***@127.0.0.1:10808>: timeout",
+            ),
+            (
+                "could not connect to http://alice:pw@127.0.0.1:10808!",
+                "could not connect to http://***@127.0.0.1:10808!",
+            ),
+            (
+                "`http://alice:pw@127.0.0.1:10808`",
+                "`http://***@127.0.0.1:10808`",
+            ),
+            (
+                "代理配置错误（http://alice:pw@127.0.0.1:10808），请检查网络",
+                "代理配置错误（http://***@127.0.0.1:10808），请检查网络",
+            ),
+            (
+                "连接http://alice:pw@127.0.0.1:10808失败",
+                "连接http://***@127.0.0.1:10808失败",
+            ),
+            (
+                "连接http://alice:pw@proxy.example.com，超时",
+                "连接http://***@proxy.example.com，超时",
+            ),
+            (
+                "代理地址为http://用户:密码@127.0.0.1:10808。",
+                "代理地址为http://***@127.0.0.1:10808。",
+            ),
+            (
+                "代理（socks5://u:p/w@[::1]:10808）失败",
+                "代理（socks5://***@[::1]:10808）失败",
+            ),
+            (
+                "代理：http://alice:pw@127.0.0.1:10808，联系foo@bar.com",
+                "代理：http://***@127.0.0.1:10808，联系foo@bar.com",
+            ),
+            (
+                "代理：[http://alice:pw@127.0.0.1:10808]，联系foo@bar.com",
+                "代理：[http://***@127.0.0.1:10808]，联系foo@bar.com",
+            ),
+            (
+                "http://alice:密码/foo@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808",
+            ),
+            (
+                "http://alice:p@ss]w@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808",
+            ),
+            (
+                "http://alice:p@ss,w@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808",
+            ),
+            // Iter 3 :// & Multi-URL (27-37)
+            (
+                "http://alice:a://b@127.0.0.1:8080",
+                "http://***@127.0.0.1:8080",
+            ),
+            (
+                "http://alice:a://b@127.0.0.1:8080,https://bob:pw@10.0.0.2:8080",
+                "http://***@127.0.0.1:8080,https://***@10.0.0.2:8080",
+            ),
+            (
+                "http://alice:1234/a://b@proxy.example.com",
+                "http://***@proxy.example.com",
+            ),
+            (
+                "http://https://user:pass@host:8080",
+                "http://https://***@host:8080",
+            ),
+            (
+                "http://alice:1234/56@proxy.example.com",
+                "http://***@proxy.example.com",
+            ),
+            (
+                "代理：http://alice:1234/56@proxy.example.com，超时",
+                "代理：http://***@proxy.example.com，超时",
+            ),
+            (
+                "first socks5://a:b'c@127.0.0.1:1080 then https://d:e/f@proxy.local:8443",
+                "first socks5://***@127.0.0.1:1080 then https://***@proxy.local:8443",
+            ),
+            (
+                "socks5://a:b'c@127.0.0.1:1080,https://d:e/f@proxy.local:8443",
+                "socks5://***@127.0.0.1:1080,https://***@proxy.local:8443",
+            ),
+            (
+                "http://example.com,https://alice:pw@127.0.0.1:10808",
+                "http://example.com,https://***@127.0.0.1:10808",
+            ),
+            (
+                "代理1：http://alice:pw@127.0.0.1:10808，代理2：https://bob:pw@10.0.0.2:8080",
+                "代理1：http://***@127.0.0.1:10808，代理2：https://***@10.0.0.2:8080",
+            ),
+            (
+                "https://alice:p/w@proxy.example.com:8443/search?email=user@domain.com",
+                "https://***@proxy.example.com:8443/search?email=user@domain.com",
+            ),
+            // Challenges A-C (38-43)
+            (
+                "http://alice:1234!pw/56@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808",
+            ),
+            (
+                "http://alice:1234,56/78@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808",
+            ),
+            (
+                "http://alice!pw/56@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808",
+            ),
+            (
+                "http://alice.smith/pw@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808",
+            ),
+            (
+                "http://alice/pw@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808",
+            ),
+            (
+                "http://alice:p@ss/w@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808",
+            ),
+            // Challenge D (44-49)
+            (
+                "socks5://u:p/w@[fe80::1%eth0]:10808",
+                "socks5://***@[fe80::1%eth0]:10808",
+            ),
+            (
+                "socks5://u:p/w@[fe80::1%25eth0.1]:10808",
+                "socks5://***@[fe80::1%25eth0.1]:10808",
+            ),
+            (
+                "socks5://u:p/w@[fe80::1%en-0_1]:10808",
+                "socks5://***@[fe80::1%en-0_1]:10808",
+            ),
+            (
+                "http://alice:pw@127.0.0.1:10808|http://bob:secret@10.0.0.1:8080",
+                "http://***@127.0.0.1:10808|http://***@10.0.0.1:8080",
+            ),
+            (
+                "proxy http://alice:pw@127.0.0.1:10808:timeout",
+                "proxy http://***@127.0.0.1:10808:timeout",
+            ),
+            (
+                "proxy http://alice:pw@[::1]:10808:timeout",
+                "proxy http://***@[::1]:10808:timeout",
+            ),
+            // Reviewer Challenge 1 & Multi-URL (50-57)
+            (
+                "http://intranet:8080/path,https://alice:pw@127.0.0.1:10808",
+                "http://intranet:8080/path,https://***@127.0.0.1:10808",
+            ),
+            (
+                "http://intranet:8080/path|https://alice:pw@127.0.0.1:10808",
+                "http://intranet:8080/path|https://***@127.0.0.1:10808",
+            ),
+            (
+                "http://intranet:8080/path;https://alice:pw@127.0.0.1:10808",
+                "http://intranet:8080/path;https://***@127.0.0.1:10808",
+            ),
+            (
+                "http://intranet:8080/path，https://alice:pw@127.0.0.1:10808",
+                "http://intranet:8080/path，https://***@127.0.0.1:10808",
+            ),
+            (
+                "http://intranet:8080:timeout,https://alice:pw@127.0.0.1:10808",
+                "http://intranet:8080:timeout,https://***@127.0.0.1:10808",
+            ),
+            (
+                "代理1：http://alice:pw@127.0.0.1:10808，请访问https://bob:pw@10.0.0.2:8080",
+                "代理1：http://***@127.0.0.1:10808，请访问https://***@10.0.0.2:8080",
+            ),
+            (
+                "连接http://intranet:8080失败并尝试https://bob:pw@10.0.0.2:8080",
+                "连接http://intranet:8080失败并尝试https://***@10.0.0.2:8080",
+            ),
+            (
+                "连接http://intranet:8080/path，请访问https://bob:pw@10.0.0.2:8080",
+                "连接http://intranet:8080/path，请访问https://***@10.0.0.2:8080",
+            ),
+            // CJK & New Boundary Edge Cases (58-75)
+            (
+                "http://alice:1234:56/78@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808",
+            ),
+            (
+                "http://alice:1234:timeout/56@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808",
+            ),
+            (
+                "http://alice:1234:timeout@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808",
+            ),
+            (
+                "http://alice:p@ss，w@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808",
+            ),
+            (
+                "http://alice:1234/密码a://b@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808",
+            ),
+            (
+                "http://alice:1234!pw/a://b@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808",
+            ),
+            (
+                "http://alice:1234!pw,a://b@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808",
+            ),
+            (
+                "http://alice:p@ss/a://b@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808",
+            ),
+            (
+                "http://alice:p@127.0.0.1:10808:pw@10.0.0.1:8080",
+                "http://***@10.0.0.1:8080",
+            ),
+            (
+                "http://alice:p|w@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808",
+            ),
+            (
+                "http://alice:p|w@127.0.0.1:10808|http://bob:secret@10.0.0.1:8080",
+                "http://***@127.0.0.1:10808|http://***@10.0.0.1:8080",
+            ),
+            (
+                "http://alice:pw@127.0.0.1:10808,[http://bob:secret@10.0.0.1:8080]",
+                "http://***@127.0.0.1:10808,[http://***@10.0.0.1:8080]",
+            ),
+            (
+                "proxy(http://alice:pw@127.0.0.1:10808)and(http://bob:secret@10.0.0.1:8080)",
+                "proxy(http://***@127.0.0.1:10808)and(http://***@10.0.0.1:8080)",
+            ),
+            (
+                "proxy http://alice:pw@127.0.0.1:10808:timeout,contact@foo.com",
+                "proxy http://***@127.0.0.1:10808:timeout,contact@foo.com",
+            ),
+            (
+                "http://alice.smith/pw@[fe80::1%eth0]:10808",
+                "http://***@[fe80::1%eth0]:10808",
+            ),
+            (
+                "http://alice:p@[fe80::1%eth0]@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808",
+            ),
+            (
+                "http://alice:1234(a://b@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808",
+            ),
+            (
+                "http://intranet/path,https://alice:pw@127.0.0.1:10808",
+                "http://intranet/path,https://***@127.0.0.1:10808",
+            ),
+            // Non-Credential False Positives (76-85)
+            (
+                "https://example.com/search?email=user@domain.com",
+                "https://example.com/search?email=user@domain.com",
+            ),
+            (
+                "https://example.com:8443/user@domain.com",
+                "https://example.com:8443/user@domain.com",
+            ),
+            (
+                "https://example.com:8443/search?email=user@domain.com",
+                "https://example.com:8443/search?email=user@domain.com",
+            ),
+            (
+                "https://intranet:8080/search?email=user@domain.com",
+                "https://intranet:8080/search?email=user@domain.com",
+            ),
+            (
+                "http://intranet:8080/search?email=user@domain.com",
+                "http://intranet:8080/search?email=user@domain.com",
+            ),
+            (
+                "https://example.com#section@1",
+                "https://example.com#section@1",
+            ),
+            (
+                "https://intranet:8080#section@domain.com",
+                "https://intranet:8080#section@domain.com",
+            ),
+            (
+                "https://intranet:8080?email=user@domain.com",
+                "https://intranet:8080?email=user@domain.com",
+            ),
+            (
+                "https://example.com/user@domain.com",
+                "https://example.com/user@domain.com",
+            ),
+            (
+                "https://example.com/path/to/resource",
+                "https://example.com/path/to/resource",
+            ),
+            // Additional Explorer 1 & Challenger coverage
+            (
+                "http://alice:p@ss/w@proxy.example.com",
+                "http://***@proxy.example.com",
+            ),
+            (
+                "http://alice:p@ss/w@127.0.0.1:10808/search?email=user@domain.com",
+                "http://***@127.0.0.1:10808/search?email=user@domain.com",
+            ),
+            (
+                "http://alice:p?w=1@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808",
+            ),
+            (
+                "http://alice:1234?w@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808",
+            ),
+        ];
+
+        assert!(cases.len() >= 85);
+        for (input, expected) in cases {
+            assert_eq!(sanitize_error_message(input), expected, "input: {input}");
+        }
+    }
+
+    #[test]
+    fn parses_leading_host_and_port_grammar_cases() {
+        assert_eq!(
+            parse_leading_host_and_port("[fe80::1%eth0]:10808"),
+            Some(("[fe80::1%eth0]", Some(10808), 20))
+        );
+        assert_eq!(
+            parse_leading_host_and_port("[fe80::1%25eth0.1]:10808"),
+            Some(("[fe80::1%25eth0.1]", Some(10808), 24))
+        );
+        assert_eq!(
+            parse_leading_host_and_port("[::1]:10808"),
+            Some(("[::1]", Some(10808), 11))
+        );
+        assert_eq!(parse_leading_host_and_port("[fe80::1%]"), None);
+        assert_eq!(parse_leading_host_and_port("[%eth0]"), None);
+        assert_eq!(parse_leading_host_and_port("[fe80::1%eth0%1]"), None);
+        assert_eq!(parse_leading_host_and_port("alice:pass"), None);
+        assert_eq!(parse_leading_host_and_port("127.0.0.1:10808:8080"), None);
+        assert_eq!(
+            parse_leading_host_and_port("127.0.0.1:10808:timeout"),
+            Some(("127.0.0.1", Some(10808), 15))
+        );
+    }
+
+    #[test]
+    fn fuzz_10000_utf8_cjk_url_redaction_never_panics_or_hangs() {
+        const FRAGMENTS: &[&str] = &[
+            "http://",
+            "https://",
+            "socks5://",
+            "a://b",
+            "alice",
+            "bob",
+            "1234",
+            "pw",
+            "用户",
+            "密码",
+            "代理：",
+            "，联系",
+            "失败",
+            "@",
+            "/",
+            "?",
+            "#",
+            ":",
+            "!",
+            ",",
+            "|",
+            ";",
+            "(",
+            ")",
+            "[",
+            "]",
+            "\"",
+            "'",
+            "127.0.0.1:10808",
+            "proxy.example.com",
+            "[fe80::1%eth0]:10808",
+            "[::1]:10808",
+            "foo@bar.com",
+            "email=user@domain.com",
+            " ",
+            "。",
+            "（",
+            "）",
+        ];
+
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        for case_idx in 0..10_000 {
+            let parts = (next_u64() % 12) + 1;
+            let mut input = String::new();
+            for _ in 0..parts {
+                let frag = FRAGMENTS[(next_u64() as usize) % FRAGMENTS.len()];
+                input.push_str(frag);
+            }
+            let sanitized = sanitize_error_message(&input);
+            assert!(
+                sanitized.len() <= input.len() + 3 * input.matches("://").count(),
+                "unexpected growth on case {case_idx}: input={input:?}, sanitized={sanitized:?}"
+            );
         }
     }
 }
