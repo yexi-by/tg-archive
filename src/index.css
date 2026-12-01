@@ -6,13 +6,20 @@
   --bg-sidebar: rgba(242, 242, 247, 0.85);
   --bg-content: #ffffff;
   --bg-elevated: #ffffff;
+  --bg-input: #f2f2f7;
   --bg-hover: rgba(0, 0, 0, 0.045);
   --bg-selected: rgba(10, 132, 255, 0.14);
   --text-primary: #1d1d1f;
-  --text-secondary: #6e6e73;
-  --border-hairline: rgba(0, 0, 0, 0.08);
+  --text-secondary: #5e5e63;
+  --border-hairline: rgba(0, 0, 0, 0.09);
+  --border-strong: rgba(0, 0, 0, 0.16);
   --accent: #0a84ff;
-  --accent-text: #007aff;
+  --accent-solid: #0066cc;
+  --accent-text: #0055b8;
+  --danger: #c92a2a;
+  --danger-solid: #c92a2a;
+  --success: #1b7f3b;
+  --warning: #9c5700;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -21,13 +28,20 @@
     --bg-sidebar: rgba(44, 44, 46, 0.85);
     --bg-content: #242426;
     --bg-elevated: #2c2c2e;
+    --bg-input: #1f1f22;
     --bg-hover: rgba(255, 255, 255, 0.06);
     --bg-selected: rgba(10, 132, 255, 0.24);
     --text-primary: #f5f5f7;
-    --text-secondary: #98989d;
-    --border-hairline: rgba(255, 255, 255, 0.1);
+    --text-secondary: #aeaeb2;
+    --border-hairline: rgba(255, 255, 255, 0.11);
+    --border-strong: rgba(255, 255, 255, 0.2);
     --accent: #0a84ff;
-    --accent-text: #409cff;
+    --accent-solid: #0066cc;
+    --accent-text: #70bcff;
+    --danger: #ff6961;
+    --danger-solid: #c92a2a;
+    --success: #32d74b;
+    --warning: #ffd60a;
   }
 }
 
@@ -36,13 +50,20 @@
   --bg-sidebar: rgba(44, 44, 46, 0.85);
   --bg-content: #242426;
   --bg-elevated: #2c2c2e;
+  --bg-input: #1f1f22;
   --bg-hover: rgba(255, 255, 255, 0.06);
   --bg-selected: rgba(10, 132, 255, 0.24);
   --text-primary: #f5f5f7;
-  --text-secondary: #98989d;
-  --border-hairline: rgba(255, 255, 255, 0.1);
+  --text-secondary: #aeaeb2;
+  --border-hairline: rgba(255, 255, 255, 0.11);
+  --border-strong: rgba(255, 255, 255, 0.2);
   --accent: #0a84ff;
-  --accent-text: #409cff;
+  --accent-solid: #0066cc;
+  --accent-text: #70bcff;
+  --danger: #ff6961;
+  --danger-solid: #c92a2a;
+  --success: #32d74b;
+  --warning: #ffd60a;
 }
 
 html,
@@ -58,4 +79,18 @@ body,
     -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC",
     "Microsoft YaHei UI", "Segoe UI", sans-serif;
   -webkit-font-smoothing: antialiased;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+input::placeholder {
+  color: var(--text-secondary);
+  opacity: 1;
 }

@@ -262,7 +262,7 @@ fn is_multi_url_end_char(c: char) -> bool {
 
 fn is_completed_authority_trailing(
     host: &str,
-    port: Option<u16>,
+    has_port: bool,
     trailing: &str,
     scheme: &str,
     has_userinfo_at: bool,
@@ -276,9 +276,9 @@ fn is_completed_authority_trailing(
         return false;
     }
     if trailing == ":" {
-        return (port.is_some() || explicit) && (has_userinfo_at || is_known_transport_scheme(scheme));
+        return (has_port || explicit) && (has_userinfo_at || is_known_transport_scheme(scheme));
     }
-    if (has_userinfo_at || (is_known_transport_scheme(scheme) && (explicit || port.is_some())))
+    if (has_userinfo_at || (is_known_transport_scheme(scheme) && (explicit || has_port)))
         && let Some(first) = trailing.chars().next()
         && matches!(first, ',' | '&' | ';' | '|' | ')' | ']' | '>' | '}' | '+')
         && (trailing.ends_with(|c: char| {
@@ -309,7 +309,7 @@ fn is_completed_authority_trailing(
         if valid_end {
             let has_ascii_alnum = trailing.chars().any(|c| c.is_ascii_alphanumeric());
             if !has_ascii_alnum {
-                return explicit || port.is_some() || scheme.len() >= 2;
+                return explicit || has_port || scheme.len() >= 2;
             }
             if !first.is_ascii()
                 && (has_userinfo_at || !trailing.chars().any(|c| c.is_ascii_alphabetic()))
@@ -340,17 +340,17 @@ fn is_completed_authority_trailing(
             || (trailing.chars().any(|c| !c.is_ascii() && !c.is_alphanumeric())
                 && trailing.ends_with(|c: char| !c.is_ascii()));
         if ends_with_sep {
-            return port.is_some() || scheme.len() >= 2;
+            return has_port || scheme.len() >= 2;
         }
-        if (has_userinfo_at || port.is_some())
+        if (has_userinfo_at || has_port)
             && inner_sep.is_some()
             && is_known_transport_scheme(scheme)
         {
             return true;
         }
-        return port.is_some() && trailing.ends_with('=');
+        return has_port && trailing.ends_with('=');
     }
-    if (port.is_some() || explicit)
+    if (has_port || explicit)
         && let Some(after_colon) = trailing.strip_prefix(':')
         && after_colon.starts_with(|c: char| {
             c.is_ascii_alphabetic() || (!c.is_ascii() && c.is_alphanumeric())
@@ -393,14 +393,14 @@ fn is_completed_url_prefix(prefix: &str, scheme: &str, inner_sep: Option<char>) 
 
     if let Some(at_idx) = find_userinfo_separator(prefix) {
         let after_at = &prefix[at_idx + 1..];
-        if let Some((host, port, consumed)) = parse_leading_host_and_port(after_at) {
+        if let Some((host, port, consumed)) = parse_leading_authority(after_at) {
             if inner_sep.is_some() && consumed == after_at.len() {
                 return (looks_like_explicit_host(host) || port.is_some())
                     && is_known_transport_scheme(scheme);
             }
             return is_completed_authority_trailing(
                 host,
-                port,
+                port.is_some(),
                 &after_at[consumed..],
                 scheme,
                 true,
@@ -409,7 +409,7 @@ fn is_completed_url_prefix(prefix: &str, scheme: &str, inner_sep: Option<char>) 
         }
         return false;
     }
-    let Some((host, port, consumed)) = parse_leading_host_and_port(prefix) else {
+    let Some((host, port, consumed)) = parse_leading_authority(prefix) else {
         return false;
     };
     if consumed == prefix.len() {
@@ -417,7 +417,14 @@ fn is_completed_url_prefix(prefix: &str, scheme: &str, inner_sep: Option<char>) 
             && (looks_like_explicit_host(host) || port.is_some())
             && is_known_transport_scheme(scheme);
     }
-    is_completed_authority_trailing(host, port, &prefix[consumed..], scheme, false, inner_sep)
+    is_completed_authority_trailing(
+        host,
+        port.is_some(),
+        &prefix[consumed..],
+        scheme,
+        false,
+        inner_sep,
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -442,17 +449,18 @@ fn find_userinfo_separator(token: &str) -> Option<usize> {
             continue;
         }
         let after_at = &token[at_idx + 1..];
-        let Some((host, port, consumed)) = parse_leading_host_and_port(after_at) else {
+        let Some((host, port, consumed)) = parse_leading_authority(after_at) else {
             continue;
         };
+        let has_port = port.is_some();
 
-        if !is_eligible_candidate(token, at_idx, host, port) {
+        if !is_eligible_candidate(token, at_idx, host, has_port) {
             continue;
         }
 
         let before = &token[..at_idx];
         let no_query_eq = !(before.contains('?') && before.contains('='));
-        let authority_strength = authority_strength(host, port);
+        let authority_strength = authority_strength(host, has_port);
         let strong_authority = authority_strength >= 2;
         let no_delim_in_before = !before.contains(['/', '?', '#']);
 
@@ -484,7 +492,7 @@ fn find_userinfo_separator(token: &str) -> Option<usize> {
     best.map(|(_, at_idx)| at_idx)
 }
 
-fn is_eligible_candidate(token: &str, at_idx: usize, host: &str, port: Option<u16>) -> bool {
+fn is_eligible_candidate(token: &str, at_idx: usize, host: &str, has_port: bool) -> bool {
     let before = &token[..at_idx];
     let Some(delim_idx) = before.find(['/', '?', '#']) else {
         return true;
@@ -494,7 +502,7 @@ fn is_eligible_candidate(token: &str, at_idx: usize, host: &str, port: Option<u1
     let delim = before.as_bytes()[delim_idx] as char;
     let rest_before = &before[delim_idx..];
 
-    let Some((prefix_h, prefix_p, consumed)) = parse_leading_host_and_port(prefix) else {
+    let Some((prefix_h, prefix_p, consumed)) = parse_leading_authority(prefix) else {
         return true;
     };
     if consumed < prefix.len() {
@@ -502,10 +510,10 @@ fn is_eligible_candidate(token: &str, at_idx: usize, host: &str, port: Option<u1
     }
 
     match delim {
-        '#' | '?' => port.is_some(),
+        '#' | '?' => has_port,
         '/' => {
             if rest_before.contains('?') {
-                port.is_some()
+                has_port
             } else {
                 // Tradeoff: `<single_label>:<digits>/<path>@<domain>` (e.g. `intranet:8080/v1/user@domain.com`)
                 // shares syntax with portless credential hosts whose slash-password ends before an explicit domain.
@@ -513,7 +521,7 @@ fn is_eligible_candidate(token: &str, at_idx: usize, host: &str, port: Option<u1
                 let has_non_alpha_segment = rest_before.len() > 1
                     && (rest_before[1..].bytes().all(|b| b.is_ascii_digit())
                         || rest_before.contains("://"));
-                port.is_some()
+                has_port
                     || (prefix_p.is_some()
                         && !looks_like_explicit_host(prefix_h)
                         && looks_like_explicit_host(host)
@@ -524,8 +532,8 @@ fn is_eligible_candidate(token: &str, at_idx: usize, host: &str, port: Option<u1
     }
 }
 
-fn authority_strength(host: &str, port: Option<u16>) -> u8 {
-    match (looks_like_explicit_host(host), port.is_some()) {
+fn authority_strength(host: &str, has_port: bool) -> u8 {
+    match (looks_like_explicit_host(host), has_port) {
         (true, true) => 3,
         (false, true) => 2,
         (true, false) => 1,
@@ -554,7 +562,7 @@ fn is_valid_bracketed_ipv6(ipv6: &str) -> bool {
             .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.'))
 }
 
-fn parse_leading_host_and_port(s: &str) -> Option<(&str, Option<u16>, usize)> {
+fn parse_leading_authority(s: &str) -> Option<(&str, Option<&str>, usize)> {
     if s.is_empty() {
         return None;
     }
@@ -602,12 +610,12 @@ fn parse_leading_host_and_port(s: &str) -> Option<(&str, Option<u16>, usize)> {
             .take_while(|b| b.is_ascii_digit())
             .count();
         if digit_end > 0 {
-            let port = parse_port(&after_colon[..digit_end])?;
+            let port_str = &after_colon[..digit_end];
             let consumed = after_host_idx + 1 + digit_end;
             if !is_valid_authority_boundary(&s[consumed..], true, true) {
                 return None;
             }
-            return Some((host, Some(port), consumed));
+            return Some((host, Some(port_str), consumed));
         }
 
         if after_colon.is_empty() || after_colon.starts_with(char::is_whitespace) {
@@ -636,6 +644,16 @@ fn parse_leading_host_and_port(s: &str) -> Option<(&str, Option<u16>, usize)> {
     }
 
     Some((host, None, after_host_idx))
+}
+
+#[cfg(test)]
+fn parse_leading_host_and_port(s: &str) -> Option<(&str, Option<u16>, usize)> {
+    let (host, port_str, consumed) = parse_leading_authority(s)?;
+    let port = match port_str {
+        Some(p) => Some(parse_port(p)?),
+        None => None,
+    };
+    Some((host, port, consumed))
 }
 
 fn is_valid_authority_boundary(after: &str, has_port: bool, allow_trailing_dash: bool) -> bool {
@@ -673,6 +691,7 @@ fn is_valid_authority_boundary(after: &str, has_port: bool, allow_trailing_dash:
     }
 }
 
+#[cfg(test)]
 fn parse_port(p: &str) -> Option<u16> {
     if p.is_empty() || p.len() > 5 || !p.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -1824,5 +1843,69 @@ mod tests {
         );
         assert_eq!(parse_leading_host_and_port("myhost-"), None);
         assert_eq!(parse_leading_host_and_port("bad-host-:8080"), None);
+    }
+
+    #[test]
+    fn redacts_invalid_zero_and_out_of_range_port_proxy_urls_without_intranet_false_positives() {
+        let cases = [
+            (
+                "connect failed via socks5://bob:OutRangePortSecret@127.0.0.1:99999 (timeout)",
+                "connect failed via socks5://***@127.0.0.1:99999 (timeout)",
+            ),
+            (
+                "connect failed via socks5://bob:ZeroPortSecret@127.0.0.1:0 (timeout)",
+                "connect failed via socks5://***@127.0.0.1:0 (timeout)",
+            ),
+            (
+                "connect failed via socks5://bob:p@ss:w0rd@127.0.0.1:99999 (timeout)",
+                "connect failed via socks5://***@127.0.0.1:99999 (timeout)",
+            ),
+            (
+                "socks5://bob:HugePortSecret@127.0.0.1:999999999999",
+                "socks5://***@127.0.0.1:999999999999",
+            ),
+            (
+                "http://alice:pw@[::1]:0",
+                "http://***@[::1]:0",
+            ),
+            (
+                "socks5://u1:SECRET_ONE@127.0.0.1:99999,http://u2:SECRET_TWO@127.0.0.1:0",
+                "socks5://***@127.0.0.1:99999,http://***@127.0.0.1:0",
+            ),
+            (
+                "https://intranet:0/v1/user@domain.com",
+                "https://intranet:0/v1/user@domain.com",
+            ),
+            (
+                "https://intranet:99999/v1/user@domain.com",
+                "https://intranet:99999/v1/user@domain.com",
+            ),
+        ];
+
+        for (input, expected) in cases {
+            let out = sanitize_error_message(input);
+            assert_eq!(out, expected, "input: {input}");
+        }
+
+        let ui_out_range = UiError::from(AppError::ProxyConfig(
+            "connect failed via socks5://bob:OutRangePortSecret@127.0.0.1:99999 (timeout)"
+                .to_string(),
+        ));
+        assert_eq!(ui_out_range.code, "proxy_config_error");
+        assert_eq!(
+            ui_out_range.detail.as_deref(),
+            Some("connect failed via socks5://***@127.0.0.1:99999 (timeout)")
+        );
+        assert!(!ui_out_range.to_string().contains("OutRangePortSecret"));
+
+        let ui_zero_port = UiError::from(AppError::ProxyConfig(
+            "connect failed via socks5://bob:ZeroPortSecret@127.0.0.1:0 (timeout)".to_string(),
+        ));
+        assert_eq!(ui_zero_port.code, "proxy_config_error");
+        assert_eq!(
+            ui_zero_port.detail.as_deref(),
+            Some("connect failed via socks5://***@127.0.0.1:0 (timeout)")
+        );
+        assert!(!ui_zero_port.to_string().contains("ZeroPortSecret"));
     }
 }

@@ -1,0 +1,319 @@
+import { FolderPlus, KeyRound, Lock, RefreshCw, Settings, Unlock } from "lucide-react";
+import { PROXY_MODE_LABELS } from "../lib/format";
+import { pickDirectory } from "../lib/tauri";
+import { useAppStore } from "../stores/appStore";
+
+export function Sidebar() {
+  const clients = useAppStore((s) => s.clients);
+  const scanning = useAppStore((s) => s.scanning);
+  const syncing = useAppStore((s) => s.syncing);
+  const exporting = useAppStore((s) => s.exporting);
+  const syncStatusText = useAppStore((s) => s.syncStatusText);
+  const selectedClientId = useAppStore((s) => s.selectedClientId);
+  const selectedAccountIds = useAppStore((s) => s.selectedAccountIds);
+
+  const setSelectedClientId = useAppStore((s) => s.setSelectedClientId);
+  const toggleAccountFilter = useAppStore((s) => s.toggleAccountFilter);
+  const clearAccountFilter = useAppStore((s) => s.clearAccountFilter);
+  const scanClients = useAppStore((s) => s.scanClients);
+  const addScanRootDir = useAppStore((s) => s.addScanRootDir);
+  const syncClientDialogs = useAppStore((s) => s.syncClientDialogs);
+  const openSettingsModal = useAppStore((s) => s.openSettingsModal);
+  const openPasscodeModal = useAppStore((s) => s.openPasscodeModal);
+  const lockClient = useAppStore((s) => s.lockClient);
+
+  const handleAddRoot = async () => {
+    const dir = await pickDirectory();
+    if (dir) {
+      await addScanRootDir(dir);
+    }
+  };
+
+  const busy = syncing || exporting;
+
+  return (
+    <aside
+      className="w-[224px] xl:w-[252px] shrink-0 h-full min-h-0 flex flex-col border-r backdrop-blur-xl select-none"
+      style={{
+        backgroundColor: "var(--bg-sidebar)",
+        color: "var(--text-primary)",
+        borderColor: "var(--border-hairline)",
+      }}
+    >
+      <div
+        className="shrink-0 px-3 py-2.5 border-b flex items-center justify-between gap-2"
+        style={{ borderColor: "var(--border-hairline)" }}
+      >
+        <span className="text-xs font-semibold tracking-wide">客户端与账号</span>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => void scanClients()}
+            disabled={scanning || busy}
+            title="重新扫描本地客户端"
+            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium border transition-colors disabled:opacity-50 cursor-pointer"
+            style={{
+              backgroundColor: "var(--bg-elevated)",
+              borderColor: "var(--border-hairline)",
+              color: "var(--text-primary)",
+            }}
+          >
+            <RefreshCw className={`w-3 h-3 ${scanning ? "animate-spin" : ""}`} />
+            <span>扫描</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleAddRoot()}
+            disabled={scanning || busy}
+            title="添加自定义扫描目录"
+            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium border transition-colors disabled:opacity-50 cursor-pointer"
+            style={{
+              backgroundColor: "var(--bg-elevated)",
+              borderColor: "var(--border-hairline)",
+              color: "var(--text-primary)",
+            }}
+          >
+            <FolderPlus className="w-3 h-3" />
+            <span>添加</span>
+          </button>
+        </div>
+      </div>
+
+      <div className="flex-1 min-h-0 overflow-y-auto p-2.5 space-y-2.5">
+        {selectedAccountIds.length > 0 && (
+          <div className="flex items-center justify-between px-1.5 py-1 rounded-md text-xs" style={{ backgroundColor: "var(--bg-selected)" }}>
+            <span style={{ color: "var(--accent-text)" }}>
+              已按 {selectedAccountIds.length} 个账号筛选
+            </span>
+            <button
+              type="button"
+              onClick={() => void clearAccountFilter()}
+              className="font-medium underline cursor-pointer"
+              style={{ color: "var(--accent-text)" }}
+            >
+              全部账号
+            </button>
+          </div>
+        )}
+
+        {clients.length === 0 ? (
+          <div
+            className="rounded-xl border p-3.5 text-xs space-y-3"
+            style={{
+              backgroundColor: "var(--bg-elevated)",
+              borderColor: "var(--border-hairline)",
+              color: "var(--text-secondary)",
+            }}
+          >
+            <p className="leading-relaxed">
+              未检测到本地 Telegram 客户端目录。请点击下方扫描本机默认与便携目录，或手动添加客户端所在文件夹。
+            </p>
+            <div className="flex flex-col gap-1.5">
+              <button
+                type="button"
+                onClick={() => void scanClients()}
+                disabled={scanning}
+                className="w-full rounded-lg px-2.5 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50"
+                style={{
+                  backgroundColor: "var(--accent-solid)",
+                  color: "#ffffff",
+                }}
+              >
+                扫描本地客户端
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleAddRoot()}
+                disabled={scanning}
+                className="w-full rounded-lg px-2.5 py-1.5 text-xs font-medium border cursor-pointer disabled:opacity-50"
+                style={{
+                  backgroundColor: "var(--bg-content)",
+                  borderColor: "var(--border-hairline)",
+                  color: "var(--text-primary)",
+                }}
+              >
+                添加扫描目录
+              </button>
+            </div>
+          </div>
+        ) : (
+          clients.map((client) => {
+            const isSelected = selectedClientId === client.id;
+            const needsUnlock = client.passcode_locked && !client.passcode_unlocked;
+            return (
+              <div
+                key={client.id}
+                className="rounded-xl border p-2.5 space-y-2 transition-colors"
+                style={{
+                  backgroundColor: isSelected ? "var(--bg-elevated)" : "var(--bg-content)",
+                  borderColor: isSelected ? "var(--accent)" : "var(--border-hairline)",
+                }}
+              >
+                <div
+                  className="flex items-start justify-between gap-1.5 cursor-pointer"
+                  onClick={() => setSelectedClientId(client.id)}
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5">
+                      <span
+                        className="w-2 h-2 rounded-full shrink-0"
+                        style={{
+                          backgroundColor: client.running_pid
+                            ? "var(--success)"
+                            : "var(--text-secondary)",
+                        }}
+                        title={
+                          client.running_pid
+                            ? `运行中 (PID ${client.running_pid})`
+                            : "未运行"
+                        }
+                      />
+                      <span className="text-xs font-semibold truncate">
+                        {client.display_name}
+                      </span>
+                    </div>
+                    <div
+                      className="mt-0.5 text-[11px] truncate"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      {PROXY_MODE_LABELS[client.proxy.mode]}
+                      {client.running_pid ? ` · PID ${client.running_pid}` : ""}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => void syncClientDialogs(client.id)}
+                    disabled={busy}
+                    className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium border cursor-pointer disabled:opacity-50"
+                    style={{
+                      backgroundColor: "var(--bg-content)",
+                      borderColor: "var(--border-hairline)",
+                      color: "var(--text-primary)",
+                    }}
+                  >
+                    <RefreshCw className={`w-3 h-3 ${syncing && isSelected ? "animate-spin" : ""}`} />
+                    <span>同步</span>
+                  </button>
+
+                  {needsUnlock ? (
+                    <button
+                      type="button"
+                      aria-label="解锁"
+                      title="输入本地密码解锁"
+                      onClick={() => openPasscodeModal(client.id)}
+                      className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium cursor-pointer"
+                      style={{
+                        backgroundColor: "var(--bg-selected)",
+                        color: "var(--accent-text)",
+                      }}
+                    >
+                      <Unlock className="w-3 h-3" />
+                      <span>解锁</span>
+                    </button>
+                  ) : client.passcode_locked && client.passcode_unlocked ? (
+                    <button
+                      type="button"
+                      aria-label="锁定"
+                      title="清除内存密码并重新锁定"
+                      onClick={() => void lockClient(client.id)}
+                      className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium border cursor-pointer"
+                      style={{
+                        backgroundColor: "var(--bg-content)",
+                        borderColor: "var(--border-hairline)",
+                        color: "var(--text-secondary)",
+                      }}
+                    >
+                      <Lock className="w-3 h-3" />
+                      <span>锁定</span>
+                    </button>
+                  ) : null}
+
+                  <button
+                    type="button"
+                    aria-label="设置"
+                    title="客户端设置"
+                    onClick={() => openSettingsModal(client.id)}
+                    className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium border cursor-pointer"
+                    style={{
+                      backgroundColor: "var(--bg-content)",
+                      borderColor: "var(--border-hairline)",
+                      color: "var(--text-primary)",
+                    }}
+                  >
+                    <Settings className="w-3 h-3" />
+                    <span>设置</span>
+                  </button>
+                </div>
+
+                {needsUnlock ? (
+                  <div
+                    className="flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-[11px]"
+                    style={{
+                      backgroundColor: "var(--bg-hover)",
+                      color: "var(--text-secondary)",
+                    }}
+                  >
+                    <KeyRound className="w-3 h-3 shrink-0" />
+                    <span>已启用本地密码，请先解锁</span>
+                  </div>
+                ) : client.accounts.length === 0 ? (
+                  <div
+                    className="px-1.5 py-1 text-[11px]"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    暂无已识别账号槽位
+                  </div>
+                ) : (
+                  <div className="space-y-1 pt-0.5">
+                    {client.accounts.map((acc) => {
+                      const active = selectedAccountIds.includes(acc.id);
+                      const label =
+                        acc.display_name ||
+                        (acc.username ? `@${acc.username}` : `账号 #${acc.slot_index + 1}`);
+                      return (
+                        <button
+                          key={acc.id}
+                          type="button"
+                          onClick={() => void toggleAccountFilter(acc.id)}
+                          className="w-full text-left rounded-lg px-2 py-1 text-xs transition-colors flex items-center justify-between gap-1.5 cursor-pointer"
+                          style={{
+                            backgroundColor: active ? "var(--bg-selected)" : "transparent",
+                            color: active ? "var(--accent-text)" : "var(--text-primary)",
+                          }}
+                        >
+                          <span className="truncate font-medium">{label}</span>
+                          <span
+                            className="text-[10px] shrink-0 tabular-nums"
+                            style={{ color: "var(--text-secondary)" }}
+                          >
+                            DC{acc.dc_id}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            );
+          })
+        )}
+      </div>
+
+      {syncStatusText && (
+        <div
+          className="shrink-0 px-3 py-2 border-t text-[11px] truncate"
+          style={{
+            borderColor: "var(--border-hairline)",
+            color: "var(--text-secondary)",
+          }}
+          title={syncStatusText}
+        >
+          {syncStatusText}
+        </div>
+      )}
+    </aside>
+  );
+}

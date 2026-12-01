@@ -223,3 +223,15 @@ export interface UiError {
   detail: string | null;
   retryable: boolean;
 }
+
+export type ThemeMode = "system" | "light" | "dark";
+
+export type DatePreset =
+  | "this_month"
+  | "last_month"
+  | "last_7_days"
+  | "last_30_days"
+  | "custom"
+  | "all";
+
+export type ActiveView = "workspace" | "history";
