@@ -29,7 +29,6 @@ hermes-tdata = "0.2"
 
 rusqlite = { version = "0.43", features = ["bundled"] }
 sysinfo = "0.40"
-lnk = "0.6"
 
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["rt"] }

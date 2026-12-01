@@ -278,19 +278,24 @@ fn is_completed_authority_trailing(
     if trailing == ":" {
         return (port.is_some() || explicit) && (has_userinfo_at || is_known_transport_scheme(scheme));
     }
-    if has_userinfo_at
+    if (has_userinfo_at || (is_known_transport_scheme(scheme) && (explicit || port.is_some())))
         && let Some(first) = trailing.chars().next()
-        && matches!(first, ',' | '&' | ';' | '|' | ')' | ']' | '>' | '}')
-        && trailing.ends_with(['=', ':', ',', ';', '&'])
+        && matches!(first, ',' | '&' | ';' | '|' | ')' | ']' | '>' | '}' | '+')
+        && (trailing.ends_with(|c: char| {
+            is_multi_url_end_char(c) || matches!(c, ':' | '/' | '+') || !c.is_ascii()
+        }) || (inner_sep.is_some() && trailing.contains('=')))
     {
         let trimmed_start = trailing.trim_start_matches(|c: char| {
-            matches!(c, ',' | '&' | ';' | '|' | ')' | ']' | '>' | '}' | ':')
+            matches!(c, ',' | '&' | ';' | '|' | ')' | ']' | '>' | '}' | ':' | '+')
         });
-        let trimmed_body = trimmed_start.trim_end_matches(['=', ':', ',', ';', '&']);
+        let trimmed_body = trimmed_start.trim_end_matches(|c: char| {
+            is_multi_url_end_char(c) || matches!(c, ':' | '/' | '+') || !c.is_ascii()
+        });
         if !trimmed_body.is_empty()
-            && trimmed_body
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':' | '=' | ',' | '&'))
+            && (has_userinfo_at || trimmed_start.contains('='))
+            && trimmed_body.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':' | '=' | ',' | '&' | '+')
+            })
         {
             return true;
         }
@@ -345,7 +350,7 @@ fn is_completed_authority_trailing(
         }
         return port.is_some() && trailing.ends_with('=');
     }
-    if port.is_some()
+    if (port.is_some() || explicit)
         && let Some(after_colon) = trailing.strip_prefix(':')
         && after_colon.starts_with(|c: char| {
             c.is_ascii_alphabetic() || (!c.is_ascii() && c.is_alphanumeric())
@@ -356,8 +361,13 @@ fn is_completed_authority_trailing(
                 || matches!(c, '_' | '-')
                 || (!c.is_ascii() && c.is_alphanumeric())
         });
-        if let Some(aw_first) = after_word.chars().next()
+        if after_word.is_empty() {
+            if inner_sep.is_some() && (has_userinfo_at || is_known_transport_scheme(scheme)) {
+                return true;
+            }
+        } else if let Some(aw_first) = after_word.chars().next()
             && (after_word.ends_with(|c: char| is_multi_url_end_char(c) || !c.is_ascii())
+                || (after_word == "/" && (has_userinfo_at || is_known_transport_scheme(scheme)))
                 || (has_userinfo_at && after_word.ends_with(':')))
         {
             let has_ascii_alnum = after_word.chars().any(|c| c.is_ascii_alphanumeric());
@@ -565,10 +575,22 @@ fn parse_leading_host_and_port(s: &str) -> Option<(&str, Option<u16>, usize)> {
                 break;
             }
         }
-        let host_end = s[..raw_end].trim_end_matches('.').len();
-        let host = &s[..host_end];
+        let mut host_end = s[..raw_end].trim_end_matches('.').len();
+        let mut host = &s[..host_end];
         if !is_valid_hostname(host) {
-            return None;
+            if raw_end == s.len()
+                && let Some(without_dash) = host.strip_suffix('-')
+            {
+                let trimmed = without_dash.trim_end_matches('.');
+                if is_valid_hostname(trimmed) && looks_like_explicit_host(trimmed) {
+                    host_end = trimmed.len();
+                    host = trimmed;
+                } else {
+                    return None;
+                }
+            } else {
+                return None;
+            }
         }
         (host, host_end)
     };
@@ -582,7 +604,7 @@ fn parse_leading_host_and_port(s: &str) -> Option<(&str, Option<u16>, usize)> {
         if digit_end > 0 {
             let port = parse_port(&after_colon[..digit_end])?;
             let consumed = after_host_idx + 1 + digit_end;
-            if !is_valid_authority_boundary(&s[consumed..], true) {
+            if !is_valid_authority_boundary(&s[consumed..], true, true) {
                 return None;
             }
             return Some((host, Some(port), consumed));
@@ -605,14 +627,18 @@ fn parse_leading_host_and_port(s: &str) -> Option<(&str, Option<u16>, usize)> {
         return None;
     }
 
-    if !is_valid_authority_boundary(rest, false) {
+    if !is_valid_authority_boundary(
+        rest,
+        false,
+        looks_like_explicit_host(host) && rest == "-",
+    ) {
         return None;
     }
 
     Some((host, None, after_host_idx))
 }
 
-fn is_valid_authority_boundary(after: &str, has_port: bool) -> bool {
+fn is_valid_authority_boundary(after: &str, has_port: bool, allow_trailing_dash: bool) -> bool {
     let Some(next) = after.chars().next() else {
         return true;
     };
@@ -637,7 +663,7 @@ fn is_valid_authority_boundary(after: &str, has_port: bool) -> bool {
             false
         }
         '.' | ']' => !tail.starts_with(|c: char| c.is_ascii_alphanumeric()),
-        '-' => has_port && tail.is_empty(),
+        '-' => allow_trailing_dash && tail.is_empty(),
         '@' | '_' => false,
         c if c.is_ascii_alphanumeric() => false,
         c if c.is_whitespace() || !c.is_ascii() => true,
@@ -1686,6 +1712,18 @@ mod tests {
                 "http://***@127.0.0.1:10808+https://***@127.0.0.1:10808",
             ),
             (
+                "http://u1:SECRET_ONE@127.0.0.1:10808+foo=1+https://u2:SECRET_TWO@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808+foo=1+https://***@127.0.0.1:10808",
+            ),
+            (
+                "http://u1:SECRET_ONE@127.0.0.1:10808&foo=1+https://u2:SECRET_TWO@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808&foo=1+https://***@127.0.0.1:10808",
+            ),
+            (
+                "http://u1:SECRET_ONE@127.0.0.1:10808+foo=1&https://u2:SECRET_TWO@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808+foo=1&https://***@127.0.0.1:10808",
+            ),
+            (
                 "http://u1:SECRET_ONE@proxy.example.com:8080+https://u2:SECRET_TWO@127.0.0.1:10808",
                 "http://***@proxy.example.com:8080+https://***@127.0.0.1:10808",
             ),
@@ -1715,5 +1753,76 @@ mod tests {
             assert!(!out.contains("SECRET_TWO"), "leaked SECRET_TWO: {out}");
             assert!(!out.contains("pw@"), "leaked pw: {out}");
         }
+    }
+
+    #[test]
+    fn redacts_full_multi_url_matrix_without_credential_leaks() {
+        let schemes1 = [
+            "http://u1:SECRET_ONE@",
+            "socks5://u1:SECRET_ONE@",
+            "http://",
+        ];
+        let hosts1 = [
+            "127.0.0.1:10808",
+            "proxy.example.com:8080",
+            "intranet:8080",
+            "proxy.example.com",
+        ];
+        let trails = [
+            "",
+            "/v1",
+            "?a=1",
+            "+foo=1",
+            "&foo=1",
+            ":timeout",
+            "/v1?a=1",
+        ];
+        let seps = [",", "|", "&", "+", "-", "/", ":", ";"];
+        let schemes2 = ["https", "socks5"];
+
+        let mut total_cases = 0usize;
+        for s1 in schemes1 {
+            for h1 in hosts1 {
+                for trail in trails {
+                    for sep in seps {
+                        for s2 in schemes2 {
+                            let input =
+                                format!("{s1}{h1}{trail}{sep}{s2}://u2:SECRET_TWO@127.0.0.1:10808");
+                            let out = sanitize_error_message(&input);
+                            assert!(
+                                !out.contains("SECRET_ONE"),
+                                "leaked SECRET_ONE in {input:?} -> {out:?}"
+                            );
+                            assert!(
+                                !out.contains("SECRET_TWO"),
+                                "leaked SECRET_TWO in {input:?} -> {out:?}"
+                            );
+                            total_cases += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(total_cases, 1344);
+
+        // Bracketed IPv6 with trailing '-' before second URL
+        let ipv6_dash = "http://u1:SECRET_ONE@[::1]-https://u2:SECRET_TWO@127.0.0.1:10808";
+        let out_v6 = sanitize_error_message(ipv6_dash);
+        assert_eq!(
+            out_v6,
+            "http://***@[::1]-https://***@127.0.0.1:10808"
+        );
+
+        // Non-credential & single-label host protections preserved
+        assert_eq!(
+            sanitize_error_message("https://intranet:8080/v1/user@domain.com"),
+            "https://intranet:8080/v1/user@domain.com"
+        );
+        assert_eq!(
+            sanitize_error_message("https://example.com/search?email=user@domain.com"),
+            "https://example.com/search?email=user@domain.com"
+        );
+        assert_eq!(parse_leading_host_and_port("myhost-"), None);
+        assert_eq!(parse_leading_host_and_port("bad-host-:8080"), None);
     }
 }

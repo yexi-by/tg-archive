@@ -1,5 +1,6 @@
 pub mod active_filter;
 pub mod client_factory;
+pub mod exporter;
 pub mod proxy;
 pub mod tdata_bridge;
 
@@ -14,6 +15,10 @@ pub use active_filter::{
 pub use client_factory::{
     DEFAULT_SHUTDOWN_TIMEOUT, SessionConnectOptions, TelegramSessionHandle, connect_account_session,
     connect_account_session_with_vault, connect_from_session, run_cancellable,
+};
+pub use exporter::{
+    ExportProgressSink, MediaClass, NoopExportProgressSink, TauriChannelExportProgressSink,
+    VecExportProgressSink, deduplicate_export_targets, export_batch, should_download_media,
 };
 pub use proxy::{
     LoopbackTunnelGuard, ProxyEndpoint, RawSystemProxySettings, ResolvedProxy, SystemProxyReader,
