@@ -456,6 +456,31 @@ impl Store {
         Ok(())
     }
 
+    pub fn update_account_profile(&self, slot: &AccountSlot) -> AppResult<()> {
+        let conn = self.lock_conn()?;
+        let affected = conn.execute(
+            "UPDATE accounts
+             SET display_name = ?2,
+                 username = ?3,
+                 phone_masked = ?4,
+                 last_synced_at = COALESCE(?5, last_synced_at)
+             WHERE id = ?1",
+            params![
+                slot.id,
+                slot.display_name,
+                slot.username,
+                slot.phone_masked,
+                slot.last_synced_at,
+            ],
+        )?;
+
+        if affected == 0 {
+            return Err(AppError::NotFound(format!("account {}", slot.id)));
+        }
+
+        Ok(())
+    }
+
     pub fn replace_account_dialogs(&self, account_id: &str, dialogs: &[DialogItem]) -> AppResult<()> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction()?;
@@ -1361,5 +1386,49 @@ mod tests {
             results.len(),
             elapsed
         );
+    }
+
+    #[test]
+    fn update_account_profile_clears_removed_username_and_updates_synced_at_with_zero_dialogs() {
+        let store = Store::open_in_memory().expect("open store");
+        store
+            .upsert_clients(&[sample_client("client_1", "portable/tdata")])
+            .expect("upsert client");
+
+        let mut acc = sample_account("acc_1", "client_1", 0, 10001);
+        acc.last_synced_at = Some(1_700_000_100);
+        store
+            .upsert_accounts("client_1", std::slice::from_ref(&acc))
+            .expect("seed account");
+
+        // Live sync returns 0 dialogs, clears username, and updates last_synced_at.
+        store
+            .replace_account_dialogs("acc_1", &[])
+            .expect("replace with 0 dialogs");
+
+        let refreshed = AccountSlot {
+            display_name: Some("Alice Updated".to_string()),
+            username: None,
+            phone_masked: Some("+1000***9999".to_string()),
+            last_synced_at: Some(1_700_000_999),
+            ..acc
+        };
+        store
+            .update_account_profile(&refreshed)
+            .expect("update account profile");
+
+        let listed = store.list_clients().expect("list clients");
+        let saved = &listed[0].accounts[0];
+        assert_eq!(saved.display_name.as_deref(), Some("Alice Updated"));
+        assert_eq!(saved.username, None);
+        assert_eq!(saved.phone_masked.as_deref(), Some("+1000***9999"));
+        assert_eq!(saved.last_synced_at, Some(1_700_000_999));
+
+        let missing = AccountSlot {
+            id: "acc_missing".to_string(),
+            ..refreshed
+        };
+        let err = store.update_account_profile(&missing).unwrap_err();
+        assert!(matches!(err, AppError::NotFound(_)));
     }
 }

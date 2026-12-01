@@ -202,8 +202,12 @@ fn find_next_url_boundary(s: &str) -> usize {
     while let Some(rel_sep) = slice[search_from..].find("://") {
         let sep_idx = search_from + rel_sep;
         let mut scheme_start = sep_idx;
+        let mut inner_starts = Vec::new();
         for (idx, ch) in slice[..sep_idx].char_indices().rev() {
             if ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.') {
+                if matches!(ch, '+' | '-' | '.') && idx + 1 < sep_idx {
+                    inner_starts.push((idx + 1, ch));
+                }
                 scheme_start = idx;
             } else {
                 break;
@@ -217,8 +221,18 @@ fn find_next_url_boundary(s: &str) -> usize {
                 return 0;
             }
             let prefix = &slice[..scheme_start];
-            if is_completed_url_prefix(prefix, scheme) {
+            if is_completed_url_prefix(prefix, scheme, None) {
                 return scheme_start;
+            }
+        }
+
+        for &(cand_start, sep_ch) in inner_starts.iter().rev() {
+            let cand_scheme = &slice[cand_start..sep_idx];
+            if !cand_scheme.is_empty()
+                && cand_scheme.as_bytes()[0].is_ascii_alphabetic()
+                && is_completed_url_prefix(&slice[..cand_start], cand_scheme, Some(sep_ch))
+            {
+                return cand_start;
             }
         }
 
@@ -228,10 +242,17 @@ fn find_next_url_boundary(s: &str) -> usize {
     ws_end
 }
 
+fn is_known_transport_scheme(scheme: &str) -> bool {
+    matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "http" | "https" | "socks" | "socks4" | "socks4a" | "socks5" | "ws" | "wss"
+    )
+}
+
 fn is_multi_url_boundary_char(c: char) -> bool {
     matches!(
         c,
-        ',' | '|' | ';' | '!' | ')' | ']' | '>' | '"' | '\'' | '`' | '}' | '='
+        ',' | '|' | '&' | ';' | '!' | ')' | ']' | '>' | '"' | '\'' | '`' | '}' | '='
     ) || (!c.is_ascii() && !c.is_alphanumeric())
 }
 
@@ -245,11 +266,35 @@ fn is_completed_authority_trailing(
     trailing: &str,
     scheme: &str,
     has_userinfo_at: bool,
+    inner_sep: Option<char>,
 ) -> bool {
-    if trailing.is_empty() || trailing == ":" || scheme.len() < 2 {
+    if trailing.is_empty() || scheme.len() < 2 {
         return false;
     }
     let explicit = looks_like_explicit_host(host);
+    if !has_userinfo_at && !explicit && !is_known_transport_scheme(scheme) {
+        return false;
+    }
+    if trailing == ":" {
+        return (port.is_some() || explicit) && (has_userinfo_at || is_known_transport_scheme(scheme));
+    }
+    if has_userinfo_at
+        && let Some(first) = trailing.chars().next()
+        && matches!(first, ',' | '&' | ';' | '|' | ')' | ']' | '>' | '}')
+        && trailing.ends_with(['=', ':', ',', ';', '&'])
+    {
+        let trimmed_start = trailing.trim_start_matches(|c: char| {
+            matches!(c, ',' | '&' | ';' | '|' | ')' | ']' | '>' | '}' | ':')
+        });
+        let trimmed_body = trimmed_start.trim_end_matches(['=', ':', ',', ';', '&']);
+        if !trimmed_body.is_empty()
+            && trimmed_body
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':' | '=' | ',' | '&'))
+        {
+            return true;
+        }
+    }
     if let Some(first) = trailing.chars().next()
         && (is_multi_url_boundary_char(first) || !first.is_ascii())
     {
@@ -286,12 +331,19 @@ fn is_completed_authority_trailing(
             return true;
         }
         let ends_with_sep = trailing.ends_with(is_multi_url_end_char)
+            || trailing.ends_with(['/', ':', '_'])
             || (trailing.chars().any(|c| !c.is_ascii() && !c.is_alphanumeric())
                 && trailing.ends_with(|c: char| !c.is_ascii()));
         if ends_with_sep {
             return port.is_some() || scheme.len() >= 2;
         }
-        return port.is_some() && trailing.contains(['?', '=']);
+        if (has_userinfo_at || port.is_some())
+            && inner_sep.is_some()
+            && is_known_transport_scheme(scheme)
+        {
+            return true;
+        }
+        return port.is_some() && trailing.ends_with('=');
     }
     if port.is_some()
         && let Some(after_colon) = trailing.strip_prefix(':')
@@ -305,7 +357,8 @@ fn is_completed_authority_trailing(
                 || (!c.is_ascii() && c.is_alphanumeric())
         });
         if let Some(aw_first) = after_word.chars().next()
-            && after_word.ends_with(|c: char| is_multi_url_end_char(c) || !c.is_ascii())
+            && (after_word.ends_with(|c: char| is_multi_url_end_char(c) || !c.is_ascii())
+                || (has_userinfo_at && after_word.ends_with(':')))
         {
             let has_ascii_alnum = after_word.chars().any(|c| c.is_ascii_alphanumeric());
             if !has_ascii_alnum
@@ -319,16 +372,29 @@ fn is_completed_authority_trailing(
     false
 }
 
-fn is_completed_url_prefix(prefix: &str, scheme: &str) -> bool {
+fn is_completed_url_prefix(prefix: &str, scheme: &str, inner_sep: Option<char>) -> bool {
+    let prefix = match inner_sep {
+        Some(sep_ch) => match prefix.strip_suffix(sep_ch) {
+            Some(stripped) => stripped,
+            None => return false,
+        },
+        None => prefix,
+    };
+
     if let Some(at_idx) = find_userinfo_separator(prefix) {
         let after_at = &prefix[at_idx + 1..];
         if let Some((host, port, consumed)) = parse_leading_host_and_port(after_at) {
+            if inner_sep.is_some() && consumed == after_at.len() {
+                return (looks_like_explicit_host(host) || port.is_some())
+                    && is_known_transport_scheme(scheme);
+            }
             return is_completed_authority_trailing(
                 host,
                 port,
                 &after_at[consumed..],
                 scheme,
                 true,
+                inner_sep,
             );
         }
         return false;
@@ -337,9 +403,11 @@ fn is_completed_url_prefix(prefix: &str, scheme: &str) -> bool {
         return false;
     };
     if consumed == prefix.len() {
-        return false;
+        return inner_sep.is_some()
+            && (looks_like_explicit_host(host) || port.is_some())
+            && is_known_transport_scheme(scheme);
     }
-    is_completed_authority_trailing(host, port, &prefix[consumed..], scheme, false)
+    is_completed_authority_trailing(host, port, &prefix[consumed..], scheme, false, inner_sep)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -429,11 +497,12 @@ fn is_eligible_candidate(token: &str, at_idx: usize, host: &str, port: Option<u1
             if rest_before.contains('?') {
                 port.is_some()
             } else {
-                // Tradeoff: `<single_label>:<digits>/<alpha>@<domain>` (e.g. `intranet:8080/user@domain.com`)
+                // Tradeoff: `<single_label>:<digits>/<path>@<domain>` (e.g. `intranet:8080/v1/user@domain.com`)
                 // shares syntax with portless credential hosts whose slash-password ends before an explicit domain.
-                // Restrict the portless `prefix_p` fallback to non-pure-alphabetic segments (digits, multi-segment, sub-delims).
-                let has_non_alpha_segment =
-                    rest_before.len() > 1 && !rest_before[1..].bytes().all(|b| b.is_ascii_alphabetic());
+                // Restrict the portless `prefix_p` fallback to numeric or nested-`://` slash segments.
+                let has_non_alpha_segment = rest_before.len() > 1
+                    && (rest_before[1..].bytes().all(|b| b.is_ascii_digit())
+                        || rest_before.contains("://"));
                 port.is_some()
                     || (prefix_p.is_some()
                         && !looks_like_explicit_host(prefix_h)
@@ -568,11 +637,12 @@ fn is_valid_authority_boundary(after: &str, has_port: bool) -> bool {
             false
         }
         '.' | ']' => !tail.starts_with(|c: char| c.is_ascii_alphanumeric()),
-        '@' | '-' | '_' => false,
+        '-' => has_port && tail.is_empty(),
+        '@' | '_' => false,
         c if c.is_ascii_alphanumeric() => false,
         c if c.is_whitespace() || !c.is_ascii() => true,
         '/' | '?' | '#' | '(' | ')' | '[' | '<' | '>' | '!' | '"' | '\'' | ',' | ';' | '|'
-        | '}' | '&' | '=' | '`' => true,
+        | '}' | '&' | '=' | '+' | '`' => true,
         _ => false,
     }
 }
@@ -1412,6 +1482,238 @@ mod tests {
                 sanitized.len() <= input.len() + 3 * input.matches("://").count(),
                 "unexpected growth on case {case_idx}: input={input:?}, sanitized={sanitized:?}"
             );
+        }
+    }
+
+    #[test]
+    fn resolves_m1_challenger_r5_multi_url_intranet_and_userinfo_scheme_edge_cases() {
+        let cases = [
+            // 1. Multi-URL separators & '-' / '.' scheme boundaries
+            (
+                "http://alice:pw@127.0.0.1:10808-https://bob:secret@10.0.0.1:8080",
+                "http://***@127.0.0.1:10808-https://***@10.0.0.1:8080",
+            ),
+            (
+                "http://alice:pw@127.0.0.1:10808.https://bob:secret@10.0.0.1:8080",
+                "http://***@127.0.0.1:10808.https://***@10.0.0.1:8080",
+            ),
+            (
+                "proxy(http://alice:pw@127.0.0.1:10808):timeout,https://bob:secret@10.0.0.1:8080",
+                "proxy(http://***@127.0.0.1:10808):timeout,https://***@10.0.0.1:8080",
+            ),
+            (
+                "http://alice:pw@127.0.0.1:10808,next=https://bob:secret@10.0.0.1:8080",
+                "http://***@127.0.0.1:10808,next=https://***@10.0.0.1:8080",
+            ),
+            (
+                "http://alice:pw@127.0.0.1:10808&next=https://bob:secret@10.0.0.1:8080",
+                "http://***@127.0.0.1:10808&next=https://***@10.0.0.1:8080",
+            ),
+            (
+                "http://alice:pw@127.0.0.1:10808,backup:https://bob:secret@10.0.0.1:8080",
+                "http://***@127.0.0.1:10808,backup:https://***@10.0.0.1:8080",
+            ),
+            (
+                "http://alice:pw@127.0.0.1:10808:timeout:https://bob:secret@10.0.0.1:8080",
+                "http://***@127.0.0.1:10808:timeout:https://***@10.0.0.1:8080",
+            ),
+            // 2. Intranet :port REST/email-in-path false positives
+            (
+                "https://intranet:8080/v1/user@domain.com",
+                "https://intranet:8080/v1/user@domain.com",
+            ),
+            (
+                "https://intranet:8080/user_1@domain.com",
+                "https://intranet:8080/user_1@domain.com",
+            ),
+            (
+                "https://intranet:8080/user-1@domain.com",
+                "https://intranet:8080/user-1@domain.com",
+            ),
+            (
+                "https://intranet:8080/user.name@domain.com",
+                "https://intranet:8080/user.name@domain.com",
+            ),
+            (
+                "http://alice:1234/56@proxy.example.com",
+                "http://***@proxy.example.com",
+            ),
+            (
+                "http://alice:1234/a://b@proxy.example.com",
+                "http://***@proxy.example.com",
+            ),
+            // 3. Userinfo '://' over-split suppression
+            (
+                "http://alice:1234/a?b=xy://d@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808",
+            ),
+            (
+                "http://alice:1234/a?b=ab://d@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808",
+            ),
+            (
+                "http://alice:1234/a?b=cde://d@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808",
+            ),
+            (
+                "http://alice:1234/a?b=ftp://d@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808",
+            ),
+            (
+                "http://alice:1234/a?b=c&k=xy://d@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808",
+            ),
+        ];
+
+        for (input, expected) in cases {
+            assert_eq!(sanitize_error_message(input), expected, "input: {input}");
+        }
+    }
+
+    #[test]
+    fn redacts_multi_url_across_colon_slash_v1_dash_and_v1_colon_boundaries() {
+        let cases = [
+            // ':' boundary
+            (
+                "http://u1:SECRET_ONE@127.0.0.1:10808:https://u2:SECRET_TWO@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808:https://***@127.0.0.1:10808",
+            ),
+            (
+                "http://u1:SECRET_ONE@intranet:8080:https://u2:SECRET_TWO@127.0.0.1:10808",
+                "http://***@intranet:8080:https://***@127.0.0.1:10808",
+            ),
+            (
+                "http://intranet:8080:https://u2:SECRET_TWO@127.0.0.1:10808",
+                "http://intranet:8080:https://***@127.0.0.1:10808",
+            ),
+            // '/' boundary
+            (
+                "http://u1:SECRET_ONE@127.0.0.1:10808/https://u2:SECRET_TWO@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808/https://***@127.0.0.1:10808",
+            ),
+            (
+                "http://u1:SECRET_ONE@intranet:8080/https://u2:SECRET_TWO@127.0.0.1:10808",
+                "http://***@intranet:8080/https://***@127.0.0.1:10808",
+            ),
+            (
+                "http://intranet:8080/https://u2:SECRET_TWO@127.0.0.1:10808",
+                "http://intranet:8080/https://***@127.0.0.1:10808",
+            ),
+            // '/v1-' boundary
+            (
+                "http://u1:SECRET_ONE@127.0.0.1:10808/v1-https://u2:SECRET_TWO@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808/v1-https://***@127.0.0.1:10808",
+            ),
+            (
+                "http://u1:SECRET_ONE@intranet:8080/v1-https://u2:SECRET_TWO@127.0.0.1:10808",
+                "http://***@intranet:8080/v1-https://***@127.0.0.1:10808",
+            ),
+            (
+                "http://intranet:8080/v1-https://u2:SECRET_TWO@127.0.0.1:10808",
+                "http://intranet:8080/v1-https://***@127.0.0.1:10808",
+            ),
+            // '/v1:' boundary
+            (
+                "http://u1:SECRET_ONE@127.0.0.1:10808/v1:https://u2:SECRET_TWO@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808/v1:https://***@127.0.0.1:10808",
+            ),
+            (
+                "http://u1:SECRET_ONE@intranet:8080/v1:https://u2:SECRET_TWO@127.0.0.1:10808",
+                "http://***@intranet:8080/v1:https://***@127.0.0.1:10808",
+            ),
+            (
+                "http://intranet:8080/v1:https://u2:SECRET_TWO@127.0.0.1:10808",
+                "http://intranet:8080/v1:https://***@127.0.0.1:10808",
+            ),
+            // '-' boundary on single-label intranet:port
+            (
+                "http://intranet:8080-https://u2:SECRET_TWO@127.0.0.1:10808",
+                "http://intranet:8080-https://***@127.0.0.1:10808",
+            ),
+        ];
+
+        for (input, expected) in cases {
+            let out = sanitize_error_message(input);
+            assert_eq!(out, expected, "input: {input}");
+            assert!(!out.contains("SECRET_ONE"), "leaked SECRET_ONE: {out}");
+            assert!(!out.contains("SECRET_TWO"), "leaked SECRET_TWO: {out}");
+        }
+    }
+
+    #[test]
+    fn redacts_multi_url_across_ampersand_and_plus_boundaries() {
+        let cases = [
+            // '&' boundaries across explicit hosts, single-label intranet:port, and queries
+            (
+                "http://u1:SECRET_ONE@127.0.0.1:10808&https://u2:SECRET_TWO@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808&https://***@127.0.0.1:10808",
+            ),
+            (
+                "http://u1:SECRET_ONE@proxy.example.com:8080&socks5://u2:SECRET_TWO@127.0.0.1:10808",
+                "http://***@proxy.example.com:8080&socks5://***@127.0.0.1:10808",
+            ),
+            (
+                "http://u1:SECRET_ONE@intranet:8080&https://u2:SECRET_TWO@intranet:8080",
+                "http://***@intranet:8080&https://***@intranet:8080",
+            ),
+            (
+                "http://u1:SECRET_ONE@intranet:8080?a=1&https://u2:SECRET_TWO@127.0.0.1:10808",
+                "http://***@intranet:8080?a=1&https://***@127.0.0.1:10808",
+            ),
+            (
+                "http://u1:SECRET_ONE@intranet:8080/v1?a=1&https://u2:SECRET_TWO@127.0.0.1:10808",
+                "http://***@intranet:8080/v1?a=1&https://***@127.0.0.1:10808",
+            ),
+            (
+                "http://u1:SECRET_ONE@127.0.0.1:10808&foo=1&https://u2:SECRET_TWO@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808&foo=1&https://***@127.0.0.1:10808",
+            ),
+            (
+                "http://intranet:8080&https://u2:SECRET_TWO@127.0.0.1:10808",
+                "http://intranet:8080&https://***@127.0.0.1:10808",
+            ),
+            (
+                "http://intranet:8080?a=1&https://u2:SECRET_TWO@127.0.0.1:10808",
+                "http://intranet:8080?a=1&https://***@127.0.0.1:10808",
+            ),
+            (
+                "http://alice:pw@127.0.0.1:8080/a?x=1&y=2",
+                "http://***@127.0.0.1:8080/a?x=1&y=2",
+            ),
+            // '+' boundaries across explicit hosts and single-label intranet:port
+            (
+                "http://u1:SECRET_ONE@127.0.0.1:10808+https://u2:SECRET_TWO@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808+https://***@127.0.0.1:10808",
+            ),
+            (
+                "http://u1:SECRET_ONE@proxy.example.com:8080+https://u2:SECRET_TWO@127.0.0.1:10808",
+                "http://***@proxy.example.com:8080+https://***@127.0.0.1:10808",
+            ),
+            (
+                "http://u1:SECRET_ONE@intranet:8080+https://u2:SECRET_TWO@127.0.0.1:10808",
+                "http://***@intranet:8080+https://***@127.0.0.1:10808",
+            ),
+            (
+                "http://u1:SECRET_ONE@proxy.example.com+https://u2:SECRET_TWO@127.0.0.1:10808",
+                "http://***@proxy.example.com+https://***@127.0.0.1:10808",
+            ),
+            // Preserve query scheme suppression with '+' separator
+            (
+                "http://alice:1234/a?b=c+xy://d@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808",
+            ),
+            (
+                "http://alice:1234/a?b=c+ftp://d@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808",
+            ),
+        ];
+
+        for (input, expected) in cases {
+            let out = sanitize_error_message(input);
+            assert_eq!(out, expected, "input: {input}");
+            assert!(!out.contains("SECRET_ONE"), "leaked SECRET_ONE: {out}");
+            assert!(!out.contains("SECRET_TWO"), "leaked SECRET_TWO: {out}");
+            assert!(!out.contains("pw@"), "leaked pw: {out}");
         }
     }
 }
