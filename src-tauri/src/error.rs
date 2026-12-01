@@ -231,7 +231,7 @@ fn find_next_url_boundary(s: &str) -> usize {
 fn is_multi_url_boundary_char(c: char) -> bool {
     matches!(
         c,
-        ',' | '|' | ';' | ')' | ']' | '>' | '"' | '\'' | '`' | '}' | '='
+        ',' | '|' | ';' | '!' | ')' | ']' | '>' | '"' | '\'' | '`' | '}' | '='
     ) || (!c.is_ascii() && !c.is_alphanumeric())
 }
 
@@ -244,18 +244,44 @@ fn is_completed_authority_trailing(
     port: Option<u16>,
     trailing: &str,
     scheme: &str,
+    has_userinfo_at: bool,
 ) -> bool {
-    if trailing.is_empty() || trailing == ":" {
+    if trailing.is_empty() || trailing == ":" || scheme.len() < 2 {
         return false;
     }
     let explicit = looks_like_explicit_host(host);
     if let Some(first) = trailing.chars().next()
         && (is_multi_url_boundary_char(first) || !first.is_ascii())
-        && trailing.ends_with(|c: char| is_multi_url_end_char(c) || !c.is_ascii())
     {
-        return explicit || port.is_some() || scheme.len() >= 2;
+        let is_closing_wrapper = matches!(first, ')' | ']' | '>' | '}');
+        let valid_end = trailing.ends_with(|c: char| is_multi_url_end_char(c) || !c.is_ascii())
+            || (is_closing_wrapper && trailing.ends_with(':'));
+        if valid_end {
+            let has_ascii_alnum = trailing.chars().any(|c| c.is_ascii_alphanumeric());
+            if !has_ascii_alnum {
+                return explicit || port.is_some() || scheme.len() >= 2;
+            }
+            if !first.is_ascii()
+                && (has_userinfo_at || !trailing.chars().any(|c| c.is_ascii_alphabetic()))
+            {
+                return true;
+            }
+            if is_closing_wrapper
+                && let Some(last) = trailing.chars().next_back()
+                && matches!(last, '(' | '[' | '<' | '{' | ':')
+                && trailing.len() > first.len_utf8() + last.len_utf8()
+            {
+                let middle = &trailing[first.len_utf8()..trailing.len() - last.len_utf8()];
+                if middle.chars().all(|c| c.is_ascii_alphabetic()) {
+                    return true;
+                }
+            }
+        }
     }
     if trailing.starts_with(['/', '?', '#']) {
+        if !has_userinfo_at && trailing.ends_with('=') && scheme.len() < 3 {
+            return false;
+        }
         if explicit {
             return true;
         }
@@ -269,14 +295,25 @@ fn is_completed_authority_trailing(
     }
     if port.is_some()
         && let Some(after_colon) = trailing.strip_prefix(':')
-        && after_colon.starts_with(|c: char| c.is_ascii_alphabetic())
+        && after_colon.starts_with(|c: char| {
+            c.is_ascii_alphabetic() || (!c.is_ascii() && c.is_alphanumeric())
+        })
     {
-        let after_word = after_colon
-            .trim_start_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
-        if !after_word.is_empty()
+        let after_word = after_colon.trim_start_matches(|c: char| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '_' | '-')
+                || (!c.is_ascii() && c.is_alphanumeric())
+        });
+        if let Some(aw_first) = after_word.chars().next()
             && after_word.ends_with(|c: char| is_multi_url_end_char(c) || !c.is_ascii())
         {
-            return true;
+            let has_ascii_alnum = after_word.chars().any(|c| c.is_ascii_alphanumeric());
+            if !has_ascii_alnum
+                || (!aw_first.is_ascii()
+                    && (has_userinfo_at || !after_word.chars().any(|c| c.is_ascii_alphabetic())))
+            {
+                return true;
+            }
         }
     }
     false
@@ -286,7 +323,13 @@ fn is_completed_url_prefix(prefix: &str, scheme: &str) -> bool {
     if let Some(at_idx) = find_userinfo_separator(prefix) {
         let after_at = &prefix[at_idx + 1..];
         if let Some((host, port, consumed)) = parse_leading_host_and_port(after_at) {
-            return is_completed_authority_trailing(host, port, &after_at[consumed..], scheme);
+            return is_completed_authority_trailing(
+                host,
+                port,
+                &after_at[consumed..],
+                scheme,
+                true,
+            );
         }
         return false;
     }
@@ -296,11 +339,12 @@ fn is_completed_url_prefix(prefix: &str, scheme: &str) -> bool {
     if consumed == prefix.len() {
         return false;
     }
-    is_completed_authority_trailing(host, port, &prefix[consumed..], scheme)
+    is_completed_authority_trailing(host, port, &prefix[consumed..], scheme, false)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct CandidateScore {
+    strong_authority: bool,
     no_query_eq: bool,
     authority_strength: u8,
     no_delim_in_before: bool,
@@ -331,6 +375,7 @@ fn find_userinfo_separator(token: &str) -> Option<usize> {
         let before = &token[..at_idx];
         let no_query_eq = !(before.contains('?') && before.contains('='));
         let authority_strength = authority_strength(host, port);
+        let strong_authority = authority_strength >= 2;
         let no_delim_in_before = !before.contains(['/', '?', '#']);
 
         let after_host = &after_at[consumed..];
@@ -345,6 +390,7 @@ fn find_userinfo_separator(token: &str) -> Option<usize> {
         let no_trailing_ascii_authority_at = !ascii_prefix.contains('@');
 
         let score = CandidateScore {
+            strong_authority,
             no_query_eq,
             authority_strength,
             no_delim_in_before,
@@ -378,16 +424,21 @@ fn is_eligible_candidate(token: &str, at_idx: usize, host: &str, port: Option<u1
     }
 
     match delim {
-        '#' => port.is_some(),
-        '?' => !rest_before.contains('=') && port.is_some(),
+        '#' | '?' => port.is_some(),
         '/' => {
             if rest_before.contains('?') {
-                !rest_before.contains('=') && port.is_some()
+                port.is_some()
             } else {
+                // Tradeoff: `<single_label>:<digits>/<alpha>@<domain>` (e.g. `intranet:8080/user@domain.com`)
+                // shares syntax with portless credential hosts whose slash-password ends before an explicit domain.
+                // Restrict the portless `prefix_p` fallback to non-pure-alphabetic segments (digits, multi-segment, sub-delims).
+                let has_non_alpha_segment =
+                    rest_before.len() > 1 && !rest_before[1..].bytes().all(|b| b.is_ascii_alphabetic());
                 port.is_some()
                     || (prefix_p.is_some()
                         && !looks_like_explicit_host(prefix_h)
-                        && looks_like_explicit_host(host))
+                        && looks_like_explicit_host(host)
+                        && has_non_alpha_segment)
             }
         }
         _ => false,
@@ -471,6 +522,17 @@ fn parse_leading_host_and_port(s: &str) -> Option<(&str, Option<u16>, usize)> {
         if after_colon.is_empty() || after_colon.starts_with(char::is_whitespace) {
             return Some((host, None, after_host_idx));
         }
+        if looks_like_explicit_host(host)
+            && after_colon.starts_with(|c: char| c.is_ascii_alphabetic())
+        {
+            let after_word = after_colon
+                .trim_start_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+            if !after_word.starts_with('@')
+                && !(after_word.starts_with(['/', '?', '#']) && after_word.contains('@'))
+            {
+                return Some((host, None, after_host_idx));
+            }
+        }
         return None;
     }
 
@@ -506,11 +568,11 @@ fn is_valid_authority_boundary(after: &str, has_port: bool) -> bool {
             false
         }
         '.' | ']' => !tail.starts_with(|c: char| c.is_ascii_alphanumeric()),
-        '@' | '-' | '_' | '[' => false,
+        '@' | '-' | '_' => false,
         c if c.is_ascii_alphanumeric() => false,
         c if c.is_whitespace() || !c.is_ascii() => true,
-        '/' | '?' | '#' | ')' | '>' | '!' | '"' | '\'' | ',' | ';' | '|' | '}' | '&' | '='
-        | '`' => true,
+        '/' | '?' | '#' | '(' | ')' | '[' | '<' | '>' | '!' | '"' | '\'' | ',' | ';' | '|'
+        | '}' | '&' | '=' | '`' => true,
         _ => false,
     }
 }
@@ -1174,6 +1236,117 @@ mod tests {
             parse_leading_host_and_port("127.0.0.1:10808:timeout"),
             Some(("127.0.0.1", Some(10808), 15))
         );
+        assert_eq!(
+            parse_leading_host_and_port("proxy.example.com:timeout"),
+            Some(("proxy.example.com", None, 17))
+        );
+        assert_eq!(
+            parse_leading_host_and_port("127.0.0.1:10808(backup)"),
+            Some(("127.0.0.1", Some(10808), 15))
+        );
+        assert_eq!(
+            parse_leading_host_and_port("127.0.0.1:10808[1]"),
+            Some(("127.0.0.1", Some(10808), 15))
+        );
+        assert_eq!(
+            parse_leading_host_and_port("127.0.0.1:10808<next>"),
+            Some(("127.0.0.1", Some(10808), 15))
+        );
+    }
+
+    #[test]
+    fn resolves_r4_multi_url_scoring_eligibility_and_scheme_split_challenges() {
+        let cases = [
+            // Challenge 1: Multi-URL boundaries (!, ):, :non-ascii-word + sep)
+            (
+                "http://alice:pw@127.0.0.1:10808!https://bob:secret@10.0.0.1:8080",
+                "http://***@127.0.0.1:10808!https://***@10.0.0.1:8080",
+            ),
+            (
+                "proxy(http://alice:pw@127.0.0.1:10808):https://bob:secret@10.0.0.1:8080",
+                "proxy(http://***@127.0.0.1:10808):https://***@10.0.0.1:8080",
+            ),
+            (
+                "http://alice:pw@127.0.0.1:10808:超时,https://bob:secret@10.0.0.1:8080",
+                "http://***@127.0.0.1:10808:超时,https://***@10.0.0.1:8080",
+            ),
+            (
+                "http://alice:pw@127.0.0.1:10808:超时，https://bob:secret@10.0.0.1:8080",
+                "http://***@127.0.0.1:10808:超时，https://***@10.0.0.1:8080",
+            ),
+            (
+                "http://alice:pw@127.0.0.1:10808:超时，代理2：https://bob:secret@10.0.0.1:8080",
+                "http://***@127.0.0.1:10808:超时，代理2：https://***@10.0.0.1:8080",
+            ),
+            // Challenge 2: strong_authority ranks above no_query_eq
+            (
+                "http://alice:p@ss?w=1@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808",
+            ),
+            (
+                "http://alice:p@ss?k=v@proxy.example.com:8080",
+                "http://***@proxy.example.com:8080",
+            ),
+            (
+                "https://alice:p/w@proxy.example.com:8443/search?email=user@127.0.0.1:8080",
+                "https://***@proxy.example.com:8443/search?email=user@127.0.0.1:8080",
+            ),
+            // Challenge 3: ?= with port.is_some(), and non-credential intranet:port/alpha@domain
+            (
+                "http://alice/pw?k=1@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808",
+            ),
+            (
+                "http://alice:1234/pw?k=1@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808",
+            ),
+            (
+                "https://intranet:8080/user@domain.com",
+                "https://intranet:8080/user@domain.com",
+            ),
+            // Challenge 4: Do not over-split inside userinfo containing ://
+            (
+                "http://alice:1234,pw,a://b@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808",
+            ),
+            (
+                "http://alice,pw,ab://c@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808",
+            ),
+            (
+                "http://alice:1234/pw,a://b@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808",
+            ),
+            (
+                "http://alice.smith/a://b@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808",
+            ),
+            (
+                "http://alice:1234/a?b=c://d@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808",
+            ),
+            // Challenge 5: Uncommon trailing authority boundaries
+            (
+                "http://alice:pw@127.0.0.1:10808(backup)",
+                "http://***@127.0.0.1:10808(backup)",
+            ),
+            (
+                "http://alice:pw@127.0.0.1:10808[1]",
+                "http://***@127.0.0.1:10808[1]",
+            ),
+            (
+                "http://alice:pw@127.0.0.1:10808<next>",
+                "http://***@127.0.0.1:10808<next>",
+            ),
+            (
+                "http://alice:pw@proxy.example.com:timeout",
+                "http://***@proxy.example.com:timeout",
+            ),
+        ];
+
+        for (input, expected) in cases {
+            assert_eq!(sanitize_error_message(input), expected, "input: {input}");
+        }
     }
 
     #[test]
