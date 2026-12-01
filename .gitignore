@@ -1,0 +1,22 @@
+# Dependencies & Tooling
+node_modules/
+.pnpm-store/
+
+# Build Outputs
+dist/
+dist-ssr/
+src-tauri/target/
+src-tauri/gen/schemas/
+
+# Local Env, Databases & Exports
+.env
+.env.*
+*.db
+*.db-shm
+*.db-wal
+exports/
+
+# OS & Editor Artifacts
+.DS_Store
+Thumbs.db
+*.log

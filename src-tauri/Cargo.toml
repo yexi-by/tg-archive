@@ -1,0 +1,61 @@
+[package]
+name = "tg-archive"
+version = "0.1.0"
+description = "Cross-client, multi-account Telegram Desktop archive and batch export tool"
+edition = "2024"
+rust-version = "1.95"
+
+[lib]
+name = "tg_archive_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "tg-archive"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2.5", features = [] }
+
+[dependencies]
+tauri = { version = "2.13", features = [] }
+tauri-plugin-dialog = "2.9"
+tauri-plugin-opener = "2.7"
+
+grammers-client = { version = "0.12", features = ["proxy"] }
+grammers-mtsender = { version = "0.12", features = ["proxy"] }
+grammers-session = { version = "0.12", default-features = false }
+grammers-tl-types = "0.12"
+hermes-tdata = "0.2"
+
+rusqlite = { version = "0.43", features = ["bundled"] }
+sysinfo = "0.40"
+lnk = "0.6"
+
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+zeroize = { version = "1.8", features = ["derive"] }
+base64 = "0.22"
+rand = "0.9"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinHttp",
+    "Win32_System_Com",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# Upstream hermes-tdata 0.2.1 depends on grammers-crypto 0.10.0, which fails to compile
+# when unified with glass_pumpkin 2.0.0 pulled by grammers-crypto 0.12.0 (SemVer break
+# from 2.0.0-rc0). Patching hermes-tdata 0.2.1 to use grammers-crypto 0.12 resolves it.
+[patch.crates-io]
+hermes-tdata = { path = "patches/hermes-tdata" }
