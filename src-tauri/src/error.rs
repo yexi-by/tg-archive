@@ -198,19 +198,56 @@ fn find_next_url_boundary(s: &str) -> usize {
     let ws_end = s.find(char::is_whitespace).unwrap_or(s.len());
     let slice = &s[..ws_end];
 
-    if let Some(next_sep) = slice.find("://") {
-        let mut scheme_start = next_sep;
-        for (idx, ch) in slice[..next_sep].char_indices().rev() {
+    let mut search_from = 0;
+    while let Some(rel_sep) = slice[search_from..].find("://") {
+        let sep_idx = search_from + rel_sep;
+        let mut scheme_start = sep_idx;
+        for (idx, ch) in slice[..sep_idx].char_indices().rev() {
             if ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.') {
                 scheme_start = idx;
             } else {
                 break;
             }
         }
-        return scheme_start;
+
+        let scheme = &slice[scheme_start..sep_idx];
+        let valid_scheme = !scheme.is_empty() && scheme.as_bytes()[0].is_ascii_alphabetic();
+        if valid_scheme {
+            if scheme_start == 0 {
+                return 0;
+            }
+            let prefix = &slice[..scheme_start];
+            if is_completed_url_prefix(prefix) {
+                return scheme_start;
+            }
+        }
+
+        search_from = sep_idx + 3;
     }
 
     ws_end
+}
+
+fn is_completed_url_prefix(prefix: &str) -> bool {
+    if find_userinfo_separator(prefix).is_some() {
+        return true;
+    }
+    let Some((host, port, consumed)) = parse_leading_host_and_port(prefix) else {
+        return false;
+    };
+    if consumed == prefix.len() {
+        return false;
+    }
+    let trailing = &prefix[consumed..];
+    if trailing == ":" {
+        return false;
+    }
+    if looks_like_explicit_host(host) {
+        return true;
+    }
+    port.is_some()
+        && (trailing.starts_with(|c: char| !matches!(c, '/' | ':'))
+            || trailing.contains(['?', '=']))
 }
 
 fn find_userinfo_separator(token: &str) -> Option<usize> {
@@ -224,49 +261,77 @@ fn find_userinfo_separator(token: &str) -> Option<usize> {
         None => token,
     };
 
-    if let Some(at_idx) = head.rfind('@')
-        && split_host_and_port(&head[at_idx + 1..]).is_some()
+    if head.contains('@')
+        && let Some(at_idx) = select_at_in_slice(head, 0, false, '/')
     {
         return Some(at_idx);
     }
 
     let delim_idx = first_delim?;
-    let require_explicit_port = if head.contains('@') {
+    let delim_char = token.as_bytes()[delim_idx] as char;
+    let head_had_numeric_pass = if head.contains('@') {
         false
     } else {
-        match split_host_and_port(head) {
-            Some((host, Some(_))) if !looks_like_explicit_host(host) => true,
+        match parse_leading_host_and_port(head) {
+            Some((_, _, consumed)) if consumed < head.len() => return None,
+            Some((host, Some(_), _)) if !looks_like_explicit_host(host) => true,
             Some(_) => return None,
             None => false,
         }
     };
 
     let tail = &token[delim_idx + 1..];
-    for (rel_at, _) in tail.match_indices('@') {
-        let at_idx = delim_idx + 1 + rel_at;
-        let after_at = &token[at_idx + 1..];
-        let host_end = after_at.find(['/', '?', '#']).unwrap_or(after_at.len());
-        if let Some((_, port)) = split_host_and_port(&after_at[..host_end])
-            && (!require_explicit_port || port.is_some())
-        {
+    select_at_in_slice(tail, delim_idx + 1, head_had_numeric_pass, delim_char)
+}
+
+fn select_at_in_slice(
+    slice: &str,
+    base_offset: usize,
+    head_had_numeric_pass: bool,
+    delim_char: char,
+) -> Option<usize> {
+    let mut fallback = None;
+
+    for (rel_at, _) in slice.match_indices('@') {
+        let after_at = &slice[rel_at + 1..];
+        let Some((host, port, consumed)) = parse_leading_host_and_port(after_at) else {
+            continue;
+        };
+
+        if head_had_numeric_pass {
+            let before_at = &slice[..rel_at];
+            let valid_target = port.is_some()
+                || (looks_like_explicit_host(host)
+                    && delim_char == '/'
+                    && !before_at.contains(['?', '=']));
+            if !valid_target {
+                continue;
+            }
+        }
+
+        let after_host = &after_at[consumed..];
+        let at_idx = base_offset + rel_at;
+        let is_decisive = !after_host.contains('@')
+            || after_host.chars().next().is_some_and(|c| !c.is_ascii())
+            || looks_like_explicit_host(host)
+            || port.is_some();
+
+        if is_decisive {
             return Some(at_idx);
         }
+
+        fallback = Some(at_idx);
     }
 
-    None
+    fallback
 }
 
-fn strip_trailing_wrapper(s: &str) -> &str {
-    s.trim_end_matches(['"', '\'', ')', ',', ';', '.'])
-}
-
-fn split_host_and_port(raw_host: &str) -> Option<(&str, Option<u16>)> {
-    let s = strip_trailing_wrapper(raw_host);
+fn parse_leading_host_and_port(s: &str) -> Option<(&str, Option<u16>, usize)> {
     if s.is_empty() {
         return None;
     }
 
-    if s.starts_with('[') {
+    let (host, after_host_idx) = if s.starts_with('[') {
         let close = s.find(']')?;
         let ipv6 = &s[1..close];
         if ipv6.is_empty()
@@ -277,30 +342,68 @@ fn split_host_and_port(raw_host: &str) -> Option<(&str, Option<u16>)> {
         {
             return None;
         }
-        let rest = &s[close + 1..];
-        if rest.is_empty() {
-            return Some((&s[..=close], None));
-        }
-        let port_str = rest.strip_prefix(':')?;
-        let port = parse_port(port_str)?;
-        return Some((&s[..=close], Some(port)));
-    }
-
-    let (host, port) = match s.split_once(':') {
-        Some((h, p)) => {
-            if p.contains(':') {
-                return None;
+        (&s[..=close], close + 1)
+    } else {
+        let mut raw_end = 0;
+        for (idx, ch) in s.char_indices() {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '.' | '_') {
+                raw_end = idx + ch.len_utf8();
+            } else {
+                break;
             }
-            (h, Some(parse_port(p)?))
         }
-        None => (s, None),
+        let host_end = s[..raw_end].trim_end_matches('.').len();
+        let host = &s[..host_end];
+        if !is_valid_hostname(host) {
+            return None;
+        }
+        (host, host_end)
     };
 
-    if !is_valid_hostname(host) {
+    let rest = &s[after_host_idx..];
+    if let Some(after_colon) = rest.strip_prefix(':') {
+        let digit_end = after_colon
+            .bytes()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if digit_end > 0 {
+            let port = parse_port(&after_colon[..digit_end])?;
+            let consumed = after_host_idx + 1 + digit_end;
+            if !is_valid_authority_boundary(&s[consumed..]) {
+                return None;
+            }
+            return Some((host, Some(port), consumed));
+        }
+
+        if after_colon.is_empty() || after_colon.starts_with(char::is_whitespace) {
+            return Some((host, None, after_host_idx));
+        }
         return None;
     }
 
-    Some((host, port))
+    if !is_valid_authority_boundary(rest) {
+        return None;
+    }
+
+    Some((host, None, after_host_idx))
+}
+
+fn is_valid_authority_boundary(after: &str) -> bool {
+    let Some(next) = after.chars().next() else {
+        return true;
+    };
+    let tail = &after[next.len_utf8()..];
+    match next {
+        ':' => tail.is_empty() || tail.starts_with(char::is_whitespace),
+        '.' | ']' => !tail.starts_with(|c: char| c.is_ascii_alphanumeric()),
+        '@' | '-' | '_' | '[' => false,
+        c if c.is_ascii_alphanumeric() => false,
+        c if c.is_whitespace() || !c.is_ascii() => true,
+        '/' | '?' | '#' | ')' | '>' | '!' | '"' | '\'' | ',' | ';' | '}' | '&' | '=' | '`' => {
+            true
+        }
+        _ => false,
+    }
 }
 
 fn parse_port(p: &str) -> Option<u16> {
@@ -322,7 +425,7 @@ fn is_valid_hostname(host: &str) -> bool {
         return false;
     }
     host.chars()
-        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '.' | '_'))
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
 }
 
 fn looks_like_explicit_host(host: &str) -> bool {
@@ -409,17 +512,21 @@ mod tests {
 
     #[test]
     fn avoids_false_positives_on_non_credential_urls_with_at_sign() {
-        let query_email = "https://example.com/search?email=user@domain.com";
-        assert_eq!(sanitize_error_message(query_email), query_email);
+        let cases = [
+            "https://example.com/search?email=user@domain.com",
+            "https://example.com:8443/user@domain.com",
+            "https://example.com:8443/search?email=user@domain.com",
+            "https://intranet:8080/search?email=user@domain.com",
+            "http://intranet:8080/search?email=user@domain.com",
+            "https://example.com#section@1",
+            "https://intranet:8080#section@domain.com",
+            "https://intranet:8080?email=user@domain.com",
+            "https://example.com/path/to/resource",
+        ];
 
-        let query_email_with_port = "https://example.com:8443/search?email=user@domain.com";
-        assert_eq!(
-            sanitize_error_message(query_email_with_port),
-            query_email_with_port
-        );
-
-        let plain_path = "https://example.com/path/to/resource";
-        assert_eq!(sanitize_error_message(plain_path), plain_path);
+        for input in cases {
+            assert_eq!(sanitize_error_message(input), input, "input: {input}");
+        }
     }
 
     #[test]
@@ -440,5 +547,121 @@ mod tests {
             sanitize_error_message(utf8_adjacent),
             "代理失败：http://***@127.0.0.1:10808,https://example.com/search?email=user@domain.com"
         );
+    }
+
+    #[test]
+    fn redacts_wrappers_and_unspaced_cjk_boundaries() {
+        let cases = [
+            (
+                "proxy error (http://alice:pw@127.0.0.1:10808): connection refused",
+                "proxy error (http://***@127.0.0.1:10808): connection refused",
+            ),
+            (
+                "failed for [http://alice:pw@127.0.0.1:10808]: timeout",
+                "failed for [http://***@127.0.0.1:10808]: timeout",
+            ),
+            (
+                "failed for <http://alice:pw@127.0.0.1:10808>: timeout",
+                "failed for <http://***@127.0.0.1:10808>: timeout",
+            ),
+            (
+                "could not connect to http://alice:pw@127.0.0.1:10808!",
+                "could not connect to http://***@127.0.0.1:10808!",
+            ),
+            (
+                "`http://alice:pw@127.0.0.1:10808`",
+                "`http://***@127.0.0.1:10808`",
+            ),
+            (
+                "代理配置错误（http://alice:pw@127.0.0.1:10808），请检查网络",
+                "代理配置错误（http://***@127.0.0.1:10808），请检查网络",
+            ),
+            (
+                "连接http://alice:pw@127.0.0.1:10808失败",
+                "连接http://***@127.0.0.1:10808失败",
+            ),
+            (
+                "连接http://alice:pw@proxy.example.com，超时",
+                "连接http://***@proxy.example.com，超时",
+            ),
+            (
+                "代理地址为http://用户:密码@127.0.0.1:10808。",
+                "代理地址为http://***@127.0.0.1:10808。",
+            ),
+            (
+                "代理（socks5://u:p/w@[::1]:10808）失败",
+                "代理（socks5://***@[::1]:10808）失败",
+            ),
+            (
+                "代理：http://alice:pw@127.0.0.1:10808，联系foo@bar.com",
+                "代理：http://***@127.0.0.1:10808，联系foo@bar.com",
+            ),
+            (
+                "代理：[http://alice:pw@127.0.0.1:10808]，联系foo@bar.com",
+                "代理：[http://***@127.0.0.1:10808]，联系foo@bar.com",
+            ),
+            (
+                "http://alice:密码/foo@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808",
+            ),
+            (
+                "http://alice:p@ss]w@127.0.0.1:10808",
+                "http://***@127.0.0.1:10808",
+            ),
+        ];
+
+        for (input, expected) in cases {
+            assert_eq!(sanitize_error_message(input), expected, "input: {input}");
+        }
+    }
+
+    #[test]
+    fn redacts_scheme_delimiters_and_numeric_slash_passwords_and_multi_urls() {
+        let cases = [
+            (
+                "http://alice:a://b@127.0.0.1:8080",
+                "http://***@127.0.0.1:8080",
+            ),
+            (
+                "http://alice:a://b@127.0.0.1:8080,https://bob:pw@10.0.0.2:8080",
+                "http://***@127.0.0.1:8080,https://***@10.0.0.2:8080",
+            ),
+            (
+                "http://alice:1234/a://b@proxy.example.com",
+                "http://***@proxy.example.com",
+            ),
+            (
+                "http://https://user:pass@host:8080",
+                "http://https://***@host:8080",
+            ),
+            (
+                "http://alice:1234/56@proxy.example.com",
+                "http://***@proxy.example.com",
+            ),
+            (
+                "代理：http://alice:1234/56@proxy.example.com，超时",
+                "代理：http://***@proxy.example.com，超时",
+            ),
+            (
+                "first socks5://a:b'c@127.0.0.1:1080 then https://d:e/f@proxy.local:8443",
+                "first socks5://***@127.0.0.1:1080 then https://***@proxy.local:8443",
+            ),
+            (
+                "socks5://a:b'c@127.0.0.1:1080,https://d:e/f@proxy.local:8443",
+                "socks5://***@127.0.0.1:1080,https://***@proxy.local:8443",
+            ),
+            (
+                "http://example.com,https://alice:pw@127.0.0.1:10808",
+                "http://example.com,https://***@127.0.0.1:10808",
+            ),
+            (
+                "代理1：http://alice:pw@127.0.0.1:10808，代理2：https://bob:pw@10.0.0.2:8080",
+                "代理1：http://***@127.0.0.1:10808，代理2：https://***@10.0.0.2:8080",
+            ),
+        ];
+
+        for (input, expected) in cases {
+            assert_eq!(sanitize_error_message(input), expected, "input: {input}");
+        }
     }
 }
