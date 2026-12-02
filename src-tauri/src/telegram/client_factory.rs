@@ -79,8 +79,7 @@ impl TelegramSessionHandle {
             .and_then(LoopbackTunnelGuard::last_error)
     }
 
-    /// Maps an `InvocationError`, promoting any recorded upstream HTTP/TLS proxy failure
-    /// into a clear `AppError::ProxyConfig`.
+    /// 映射 `InvocationError`，并将已记录的上游 HTTP/TLS 代理失败提升为明确的 `AppError::ProxyConfig`。
     pub fn map_invocation_error(&self, err: InvocationError) -> AppError {
         if let Some(proxy_err) = self.last_relay_error() {
             return AppError::ProxyConfig(proxy_err);
@@ -93,8 +92,8 @@ impl TelegramSessionHandle {
         self.shutdown_within(timeout).await;
     }
 
-    /// Cancels active relay/network waits, requests `SenderPoolHandle::quit()`,
-    /// awaits the runner up to `timeout`, aborts it if stalled, and drops the relay guard.
+    /// 取消活跃中继与网络等待，通知 `SenderPoolHandle::quit()`，在 `timeout` 内等待退出，
+    /// 若超时卡住则主动中止任务，并释放本地代理中继守卫。
     pub async fn shutdown_within(mut self, timeout: Duration) {
         self.session_cancel.cancel();
         let _ = self.pool_handle.quit();
@@ -120,7 +119,7 @@ impl Drop for TelegramSessionHandle {
     }
 }
 
-/// Connects a single unlocked [`TdataAccountSession`] into a [`TelegramSessionHandle`].
+/// 将单个已解锁的 [`TdataAccountSession`] 建连为 [`TelegramSessionHandle`]。
 pub async fn connect_from_session(
     account: TdataAccountSession,
     opts: &SessionConnectOptions,
@@ -144,7 +143,7 @@ pub async fn connect_from_session(
     };
 
     let pool = SenderPool::with_configuration(account.session, TELEGRAM_DESKTOP_API_ID, params);
-    // Drop unused update stream so read-only archival sessions never log channel backpressure.
+    // 丢弃用不到的实时更新流，避免只读归档会话产生通道背压告警。
     drop(pool.updates);
 
     let pool_handle = pool.handle.thin.clone();
@@ -168,7 +167,7 @@ pub async fn connect_from_session(
     })
 }
 
-/// Loads an account slot from `tdata_path` and builds a [`TelegramSessionHandle`].
+/// 从指定 `tdata_path` 加载账号槽位并构建 [`TelegramSessionHandle`]。
 pub async fn connect_account_session(
     client_id: &str,
     tdata_path: &Path,
@@ -184,7 +183,7 @@ pub async fn connect_account_session(
     connect_from_session(account, opts, cancel).await
 }
 
-/// Loads an account slot using [`PasscodeVault`] and builds a [`TelegramSessionHandle`].
+/// 结合 [`PasscodeVault`] 加载账号槽位并构建 [`TelegramSessionHandle`]。
 pub async fn connect_account_session_with_vault(
     client_id: &str,
     tdata_path: &Path,
@@ -205,8 +204,7 @@ pub async fn connect_account_session_with_vault(
     .await
 }
 
-/// Races an arbitrary async operation against `cancel` so `AutoSleep` flood waits
-/// or network stalls abort cleanly with `AppError::Cancelled`.
+/// 将任意异步操作与取消令牌 `cancel` 并行竞争，确保限流休眠或网络卡顿能及时以 `AppError::Cancelled` 中断。
 pub async fn run_cancellable<T, F>(cancel: &CancellationToken, fut: F) -> AppResult<T>
 where
     F: Future<Output = AppResult<T>>,
@@ -281,7 +279,7 @@ mod tests {
 
         let connected_notify = Arc::new(tokio::sync::Notify::new());
         let connected_signal = Arc::clone(&connected_notify);
-        // Accept connections and intentionally hold them silent so SenderPoolRunner::create_connection stalls.
+        // 接受 TCP 连接后故意保持静默，模拟 SenderPoolRunner::create_connection 网络卡死。
         let blackhole_task = tokio::spawn(async move {
             let mut held = Vec::new();
             while let Ok((stream, _)) = blackhole.accept().await {
@@ -318,7 +316,7 @@ mod tests {
         let client_clone = handle.client().clone();
         let stalled_rpc = tokio::spawn(async move { client_clone.get_me().await });
 
-        // Wait deterministically until SenderPoolRunner connects to the blackhole socket.
+        // 确定性等待直到 SenderPoolRunner 确实连上黑洞监听端口。
         tokio::time::timeout(Duration::from_secs(2), connected_notify.notified())
             .await
             .expect("SenderPoolRunner must connect to blackhole proxy before shutdown");

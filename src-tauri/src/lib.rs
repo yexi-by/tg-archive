@@ -18,7 +18,7 @@ pub fn run() {
         )
         .try_init();
 
-    let app_state = state::AppState::from_default_db().expect("failed to initialize tg-archive state");
+    let app_state = state::AppState::from_default_db().expect("初始化 tg-archive 应用状态失败");
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -38,5 +38,5 @@ pub fn run() {
             commands::open_path_in_explorer,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .expect("运行 Tauri 桌面应用时发生异常");
 }

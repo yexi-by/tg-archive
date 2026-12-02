@@ -682,7 +682,7 @@ export async function forceKillPid(pid) {
   try {
     process.kill(pid, 'SIGKILL');
   } catch {
-    // Fallback below
+    // 若直接终止失败则走下方兜底清理
   }
   if (process.platform === 'win32' && isPidAlive(pid)) {
     try {
@@ -691,7 +691,7 @@ export async function forceKillPid(pid) {
         windowsHide: true,
       });
     } catch {
-      // Ignore if process already terminated
+      // 进程已退出时忽略
     }
   }
   await waitForExit(pid, 2000);
@@ -760,7 +760,7 @@ export async function spawnDummyProcess({ args = [], hangMode = false } = {}) {
       try {
         child.stdin.write('EXIT\n');
       } catch {
-        // Ignore closed pipe
+        // 忽略已关闭管道异常
       }
       if (!hangMode) {
         child.kill('SIGTERM');

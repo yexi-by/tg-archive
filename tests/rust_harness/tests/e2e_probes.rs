@@ -399,7 +399,7 @@ fn e2e_f8_disjoint_multi_filter_5k_under_100ms() {
     assert!(hits1.is_empty());
     assert!(elapsed1.as_millis() < 100);
 
-    // Replace acc_2001 with strictly DirectMessage dialogs and query for Channel.
+    // 将 acc_2001 替换为纯私聊会话，再按频道类型查询验证返回为空。
     let dm_only = vec![DialogItem {
         account_id: "acc_2001".to_string(),
         peer_id: 9_000_001,
@@ -442,7 +442,7 @@ fn e2e_f8_corrupt_db_returns_database_ui_error() {
     assert_eq!(ui_err.code, "database_error");
     assert!(ui_err.retryable);
 
-    // Read-only SQLite file must surface SQLITE_READONLY as database_error on writes.
+    // 只读 SQLite 文件写入时必须返回 database_error（SQLITE_READONLY）。
     let ro_path = dir.path().join("readonly.db");
     {
         let store = Store::open(&ro_path).expect("init readonly.db");
@@ -1188,7 +1188,7 @@ async fn e2e_f6_loopback_socks5_to_http_connect_relay_roundtrip() {
     let parsed_addr: SocketAddr = hostport.parse().expect("valid loopback SocketAddr");
     assert_eq!(parsed_addr, relay_addr);
 
-    // (a) Wrong SOCKS5 credentials must be rejected
+    // (a) 错误的 SOCKS5 凭据必须被拒绝
     {
         let mut bad_sock = TcpStream::connect(relay_addr)
             .await
@@ -1218,7 +1218,7 @@ async fn e2e_f6_loopback_socks5_to_http_connect_relay_roundtrip() {
         assert_ne!(auth_resp[1], 0x00, "wrong credentials must be rejected");
     }
 
-    // (b) Valid SOCKS5 credentials tunnel payload through HTTP CONNECT -> echo server
+    // (b) 合法 SOCKS5 凭据经 HTTP CONNECT 中继与回显服务器完成双向转发
     {
         let mut ok_sock = TcpStream::connect(relay_addr)
             .await
@@ -1486,7 +1486,7 @@ fn e2e_f7_active_filter_pruning_and_folder_rules() {
     assert_eq!(mask_phone_number("   "), None);
 }
 
-// ---------------- Tier 2 BVA Probes (F2 - F7) ----------------
+// ---------------- Tier 2 边界值探针（F2 - F7） ----------------
 
 const TDATA_MAGIC: [u8; 4] = *b"TDF$";
 
@@ -1675,7 +1675,7 @@ fn e2e_f2_zero_account_tdata_returns_no_accounts() {
     let load_err = load_tdata_sessions("c_zero", &zero_dir, None).unwrap_err();
     assert!(matches!(load_err, AppError::NoAccounts(ref cid) if cid == "c_zero"));
 
-    // 1-account key_datas with missing slot file must also map to NoAccounts.
+    // 含 1 个槽位但缺失对应槽位文件的 key_datas 也必须映射为 NoAccounts。
     let missing_slot_dir = dir.path().join("missing_slot_tdata");
     write_synthetic_tdata(&missing_slot_dir, "", &[(0, 2, 100_001, [0x42u8; 256])]);
     let slot_path = missing_slot_dir.join(format!("{}s", tdata_mtp_file_part("data")));
@@ -1693,7 +1693,7 @@ fn e2e_f2_truncated_key_datas_and_empty_passcode() {
 
     let dir = TempArtifactsDir::new("f2-trunc");
 
-    // 1. < 24 bytes partial TDF$ header
+    // 1. 小于 24 字节的残缺 TDF$ 文件头
     let short_dir = dir.path().join("short_tdata");
     fs::create_dir_all(&short_dir).expect("create short_tdata");
     fs::write(short_dir.join("key_datas"), b"TDF$").expect("write truncated TDF$");
@@ -1701,7 +1701,7 @@ fn e2e_f2_truncated_key_datas_and_empty_passcode() {
     assert!(matches!(short_err, AppError::Telegram(_)));
     assert_eq!(UiError::from(short_err).code, "telegram_error");
 
-    // 2. 24-byte TDF$ with empty payload and valid MD5
+    // 2. 合法 MD5 但空载荷的 24 字节 TDF$ 文件
     let eof_dir = dir.path().join("eof_tdata");
     fs::create_dir_all(&eof_dir).expect("create eof_tdata");
     fs::write(eof_dir.join("key_datas"), tdata_wrap_tdf(6_004_001, &[]))
@@ -1709,7 +1709,7 @@ fn e2e_f2_truncated_key_datas_and_empty_passcode() {
     let eof_err = inspect_tdata("c_eof", &eof_dir, None).unwrap_err();
     assert!(matches!(eof_err, AppError::Telegram(_)));
 
-    // 3. Locked tdata with empty passcode Some("") -> InvalidPasscode
+    // 3. 锁定状态的 tdata 传入空密码 Some("") -> 返回 InvalidPasscode
     let locked_dir = dir.path().join("locked_tdata");
     write_synthetic_tdata(
         &locked_dir,
@@ -1888,7 +1888,7 @@ async fn e2e_f5_missing_exe_path_handling() {
         tcp_drain_delay: Duration::from_millis(10),
     };
 
-    // 1. Idle client with fallback_exe_path: None skips relaunch cleanly without panic.
+    // 1. 未运行且 fallback_exe_path 为 None 的客户端应直接跳过重启而不 panic。
     let idle_closer = Arc::new(SpyCloser::default());
     let idle_launcher = Arc::new(SpyLauncher::default());
     let idle_guard = ProcessGuard::with_deps(
@@ -1917,7 +1917,7 @@ async fn e2e_f5_missing_exe_path_handling() {
     assert!(idle_closer.wm_calls.lock().unwrap().is_empty());
     assert!(idle_launcher.launched.lock().unwrap().is_empty());
 
-    // 2. Running client without exe_path or fallback_exe_path fails safely before WM_CLOSE.
+    // 2. 运行中但缺少可执行文件路径的客户端必须在发送 WM_CLOSE 前安全报错。
     let running_proc = DiscoveryProcessInfo {
         pid: 7777,
         name: "Telegram.exe".to_string(),
@@ -2118,7 +2118,7 @@ async fn e2e_f5_external_exit_and_lease_drop_cleanup() {
     let mut child = cmd.spawn().expect("spawn short-lived native child");
     let child_pid = child.id();
     let mut child_stdin = child.stdin.take().expect("piped stdin");
-    // Hold Child handle in ChildKillGuard until after acquire() so Windows cannot recycle child_pid.
+    // 在 acquire() 结束前由 ChildKillGuard 持有子进程句柄，防止 Windows 复用 child_pid。
     let mut kill_guard = ChildKillGuard(Some(child));
 
     let closer = Win32WindowCloser;
@@ -2158,7 +2158,7 @@ async fn e2e_f5_external_exit_and_lease_drop_cleanup() {
         },
     ));
 
-    // Trigger external exit after list_running() so wait_until_exited observes alive -> exited.
+    // 在 list_running() 之后触发外部退出，使 wait_until_exited 观测到“存活 -> 已退出”状态跃迁。
     let exit_task = tokio::spawn(async move {
         let _ = listed_rx.await;
         tokio::time::sleep(Duration::from_millis(80)).await;
@@ -2188,7 +2188,7 @@ async fn e2e_f5_external_exit_and_lease_drop_cleanup() {
         "native child must have exited externally before lease returned"
     );
 
-    // Synchronous Drop with FailingLauncher must attempt relaunch, not panic, and release the mutex.
+    // 同步 Drop 遇到启动器失败时应尝试重启、不触发 panic，并正常释放互斥锁。
     drop(lease);
     assert_eq!(launcher.attempts.load(Ordering::SeqCst), 1);
 
@@ -2197,7 +2197,7 @@ async fn e2e_f5_external_exit_and_lease_drop_cleanup() {
         let _ = c.wait();
     }
 
-    // Verify per-client mutex is unlocked after Drop.
+    // 验证 Drop 之后按客户端隔离的互斥锁已被释放。
     let lock = guard.lock_for(&tdata);
     let _g = tokio::time::timeout(Duration::from_millis(200), lock.lock_owned())
         .await
@@ -2342,7 +2342,7 @@ async fn e2e_f6_bare_host_port_http_connect_relay() {
     sock.read_exact(&mut echoed).await.expect("read echoed");
     assert_eq!(&echoed, payload);
 
-    // Override matching Telegram DC bypasses proxy to Direct.
+    // 命中 Telegram 数据中心的 ProxyOverride 规则应绕过代理直连。
     let bypass_reader = Arc::new(MockSystemProxyReader {
         wininet: Some(RawSystemProxySettings {
             proxy_enable: true,

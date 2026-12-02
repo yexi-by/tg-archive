@@ -106,7 +106,7 @@ function resetStore() {
   });
 }
 
-describe("UI components accessibility, cancellation, and error feedback", () => {
+describe("界面组件无障碍、取消同步与错误反馈", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockTauri.isTauriRuntimeAvailable.mockReturnValue(true);
@@ -120,17 +120,17 @@ describe("UI components accessibility, cancellation, and error feedback", () => 
     cleanup();
   });
 
-  it("shows preview-mode status banner when running outside Tauri runtime", async () => {
+  it("在非 Tauri 浏览器环境中显示预览模式提示条", async () => {
     mockTauri.isTauriRuntimeAvailable.mockReturnValue(false);
     render(<App />);
     expect(await screen.findByText(/当前处于浏览器预览模式/)).toBeTruthy();
   });
 
-  it("shows cancel-sync action on the actively syncing client and invokes cancel_active_task", async () => {
+  it("在正在同步的客户端行展示取消同步按钮并调用 cancel_active_task", async () => {
     const clientA = makeClient("client_a", "桌面客户端 A");
     const clientB = makeClient("client_b", "便携客户端 B");
     mockTauri.scanLocalClients.mockResolvedValue([clientA, clientB]);
-    // Keep sync pending while testing cancel button
+    // 让同步请求保持挂起，便于断言取消同步按钮与导出禁用态
     mockTauri.syncActiveDialogs.mockImplementation(
       () => new Promise(() => undefined),
     );
@@ -141,12 +141,12 @@ describe("UI components accessibility, cancellation, and error feedback", () => 
     const syncButtons = screen.getAllByRole("button", { name: "同步" });
     expect(syncButtons).toHaveLength(2);
 
-    // Click sync on client B while client A is selected
+    // 选中客户端 A 时触发客户端 B 的同步操作
     fireEvent.click(syncButtons[1]);
 
     const cancelSyncBtn = await screen.findByRole("button", { name: "取消同步" });
     expect(cancelSyncBtn).toBeTruthy();
-    // Start export must be disabled during sync
+    // 同步进行中必须禁用“开始导出”按钮
     const startExportBtn = screen.getByRole("button", { name: "开始导出" }) as HTMLButtonElement;
     expect(startExportBtn.disabled).toBe(true);
 
@@ -156,7 +156,7 @@ describe("UI components accessibility, cancellation, and error feedback", () => 
     });
   });
 
-  it("closes ClientSettingsModal on Escape and shows DPAPI hint for redacted credentials", async () => {
+  it("客户端设置弹窗支持按 Escape 关闭并展示脱敏凭据 DPAPI 提示", async () => {
     const client = makeClient("client_proxy", "代理客户端", {
       proxy: { mode: "custom", custom_url: "socks5://***@127.0.0.1:1080" },
     });
@@ -175,7 +175,7 @@ describe("UI components accessibility, cancellation, and error feedback", () => 
     });
   });
 
-  it("triggers only a single get_export_history call when switching to HistoryView", async () => {
+  it("切换至导出历史视图仅触发一次 get_export_history，并安全承接目录打开错误", async () => {
     mockTauri.getExportHistory.mockResolvedValue([
       {
         run_id: "run_test_1",
@@ -201,7 +201,7 @@ describe("UI components accessibility, cancellation, and error feedback", () => 
     expect(await screen.findByText("run_test_1")).toBeTruthy();
     expect(mockTauri.getExportHistory).toHaveBeenCalledTimes(1);
 
-    // Clicking open directory on missing path displays error banner safely
+    // 点击打开不存在的目录时，应安全展示顶部错误横幅
     mockTauri.openPathInExplorer.mockRejectedValueOnce({
       code: "not_found",
       message: "未找到目标记录或路径",

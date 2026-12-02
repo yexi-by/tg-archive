@@ -113,7 +113,7 @@ input::placeholder {
   opacity: 1;
 }
 
-/* Unified focus-visible, hover & active tactile feedback */
+/* 统一的键盘焦点环、悬停与按压反馈样式 */
 button:focus-visible,
 input:focus-visible,
 select:focus-visible,

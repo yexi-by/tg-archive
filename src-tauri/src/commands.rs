@@ -37,7 +37,7 @@ pub(crate) async fn scan_local_clients_impl(
         Ok(clients)
     })
     .await
-    .map_err(|e| AppError::Internal(format!("client scan task panicked: {e}")))?
+    .map_err(|e| AppError::Internal(format!("扫描本地客户端任务异常中止: {e}")))?
 }
 
 #[tauri::command]
@@ -64,7 +64,7 @@ pub(crate) async fn add_scan_root_impl(
         Ok(clients)
     })
     .await
-    .map_err(|e| AppError::Internal(format!("add_scan_root task panicked: {e}")))?
+    .map_err(|e| AppError::Internal(format!("添加扫描目录任务异常中止: {e}")))?
 }
 
 pub(crate) fn validate_scan_root_dir(raw_path: &str) -> AppResult<String> {
@@ -148,7 +148,7 @@ pub(crate) async fn update_client_settings_impl(
         Ok(client)
     })
     .await
-    .map_err(|e| AppError::Internal(format!("update_client_settings task panicked: {e}")))?
+    .map_err(|e| AppError::Internal(format!("更新客户端设置任务异常中止: {e}")))?
 }
 
 fn validate_and_normalize_proxy(
@@ -281,7 +281,7 @@ pub(crate) async fn unlock_client_passcode_impl(
         }
     })
     .await
-    .map_err(|e| AppError::Internal(format!("unlock_client_passcode task panicked: {e}")))?
+    .map_err(|e| AppError::Internal(format!("解锁本地密码任务异常中止: {e}")))?
 }
 
 #[tauri::command]
@@ -326,7 +326,7 @@ pub(crate) async fn sync_active_dialogs_impl(
     let client_id = req.client_id.clone();
     let client = tokio::task::spawn_blocking(move || find_client_in_store(&store, &client_id))
         .await
-        .map_err(|e| AppError::Internal(format!("lookup client task panicked: {e}")))??;
+        .map_err(|e| AppError::Internal(format!("查询客户端记录任务异常中止: {e}")))??;
 
     sync_client_active_dialogs(
         &state.store,
@@ -358,7 +358,7 @@ pub(crate) async fn query_cached_dialogs_impl(
     let store = Arc::clone(&state.store);
     tokio::task::spawn_blocking(move || store.query_dialogs(&filter))
         .await
-        .map_err(|e| AppError::Internal(format!("query_cached_dialogs task panicked: {e}")))?
+        .map_err(|e| AppError::Internal(format!("检索本地缓存会话任务异常中止: {e}")))?
 }
 
 #[tauri::command]
@@ -415,7 +415,7 @@ pub(crate) async fn get_export_history_impl(state: &AppState) -> AppResult<Vec<E
     let store = Arc::clone(&state.store);
     tokio::task::spawn_blocking(move || store.list_export_runs(100))
         .await
-        .map_err(|e| AppError::Internal(format!("get_export_history task panicked: {e}")))?
+        .map_err(|e| AppError::Internal(format!("读取导出历史任务异常中止: {e}")))?
 }
 
 #[tauri::command]
@@ -425,7 +425,7 @@ pub async fn open_path_in_explorer<R: tauri::Runtime>(
 ) -> Result<(), UiError> {
     let normalized = tokio::task::spawn_blocking(move || validate_explorer_path(&path))
         .await
-        .map_err(|e| UiError::from(AppError::Internal(format!("path validation panicked: {e}"))))?
+        .map_err(|e| UiError::from(AppError::Internal(format!("校验路径任务异常中止: {e}"))))?
         .map_err(UiError::from)?;
 
     if normalized.is_dir() {
@@ -558,7 +558,7 @@ mod tests {
     async fn cancel_active_task_when_idle_and_active_works() {
         let state = AppState::with_store(Store::open_in_memory().expect("in-memory store"));
 
-        // Safe when idle
+        // 无活跃任务时调用取消应保持安全幂等
         cancel_active_task_impl(&state).expect("cancel while idle succeeds");
 
         let (guard, cancel) = state
@@ -569,7 +569,7 @@ mod tests {
         cancel_active_task_impl(&state).expect("cancel active task succeeds");
         assert!(cancel.is_cancelled());
 
-        // Repeat call while unwinding remains idempotent
+        // 任务正在取消收尾时重复调用依然保持幂等
         cancel_active_task_impl(&state).expect("repeat cancel succeeds");
         drop(guard);
     }
@@ -752,7 +752,7 @@ mod tests {
         .expect("valid settings update");
         assert_eq!(updated.display_name, "工作站客户端 Alpha");
         assert_eq!(updated.proxy.mode, ProxyMode::Custom);
-        // IPC response never exposes plaintext proxy credentials
+        // IPC 响应绝不暴露明文代理凭据
         assert_eq!(
             updated.proxy.custom_url.as_deref(),
             Some("socks5://***@127.0.0.1:1080")
@@ -761,7 +761,7 @@ mod tests {
         assert!(updated.passcode_unlocked);
         assert!(!updated.passcode_locked);
 
-        // Backend store still decrypts full credentials for MTProto connection
+        // 后端数据库仍可透明解密完整凭据供 MTProto 连接使用
         let stored_after = state
             .store
             .list_clients()
@@ -774,7 +774,7 @@ mod tests {
             Some("socks5://alice:topsecret@127.0.0.1:1080")
         );
 
-        // Re-submitting the UI-redacted placeholder preserves the DPAPI-protected credentials
+        // 原样提交界面脱敏占位串时，应保留已由 DPAPI 加密保护的原凭据
         let renamed = update_client_settings_impl(
             &state,
             "client_alpha",
@@ -951,7 +951,7 @@ mod tests {
                 peer_id: 12345,
             }],
             start_ts: Some(200),
-            end_ts: Some(100), // fails fast with InvalidInput after exercising Send future
+            end_ts: Some(100), // 验证异步 Future 满足 Send 约束后因非法区间快速返回 InvalidInput
             incremental: false,
             media_policy: MediaPolicy::MetadataOnly,
             max_file_size_mb: 0,
@@ -1038,7 +1038,7 @@ mod tests {
                 .map(|body| body.deserialize::<serde_json::Value>().expect("valid ok json"))
         };
 
-        // 1. Snake_case arguments must be rejected by real Tauri v2 command router
+        // 1. 真实 Tauri v2 命令路由必须拒绝 snake_case 参数命名
         let bad_casing = invoke_json(
             "update_client_settings",
             serde_json::json!({
@@ -1050,7 +1050,7 @@ mod tests {
         );
         assert!(bad_casing.is_err(), "snake_case args must fail real Tauri IPC dispatch");
 
-        // 2. Valid camelCase update_client_settings encrypts credentials & redacts IPC output
+        // 2. 合法的 camelCase update_client_settings 应加密落盘并脱敏 IPC 返回值
         let updated = invoke_json(
             "update_client_settings",
             serde_json::json!({
@@ -1068,7 +1068,7 @@ mod tests {
         assert_eq!(updated["proxy"]["custom_url"], "socks5://***@127.0.0.1:1080");
         assert!(!updated.to_string().contains("SecretIpcPass"));
 
-        // 3. Passcode unlock & lock round-trip through real Tauri IPC router
+        // 3. 通过真实 Tauri IPC 路由验证本地密码解锁与重新锁定闭环
         let wrong_pass = invoke_json(
             "unlock_client_passcode",
             serde_json::json!({ "clientId": "client_ipc", "passcode": "wrong" }),
@@ -1092,7 +1092,7 @@ mod tests {
         );
         assert!(locked.is_ok());
 
-        // 4. Query dialogs, get_export_history, cancel_active_task, invalid open_path_in_explorer
+        // 4. 验证缓存会话查询、导出历史、取消任务与无效路径打开的 IPC 错误契约
         let history = invoke_json("get_export_history", serde_json::json!({}))
             .expect("get_export_history via IPC");
         assert_eq!(history.as_array().map(Vec::len), Some(1));

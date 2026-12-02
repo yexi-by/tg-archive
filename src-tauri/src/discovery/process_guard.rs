@@ -63,7 +63,7 @@ pub struct AcquireOptions {
     pub appdata_dir: Option<PathBuf>,
 }
 
-/// Default production inspector backed by `sysinfo 0.40`.
+/// 基于 `sysinfo 0.40` 的默认生产环境进程检测器。
 #[derive(Debug, Default)]
 pub struct SysinfoProcessInspector;
 
@@ -73,7 +73,7 @@ impl ProcessInspector for SysinfoProcessInspector {
     }
 }
 
-/// Default production launcher using detached `std::process::Command::spawn()`.
+/// 基于独立子进程 `std::process::Command::spawn()` 的默认客户端启动器。
 #[derive(Debug, Default)]
 pub struct StdProcessLauncher;
 
@@ -89,7 +89,7 @@ impl ProcessLauncher for StdProcessLauncher {
             .stderr(Stdio::null());
         cmd.spawn().map_err(|e| {
             AppError::ProcessGuard(format!(
-                "failed to relaunch client {}: {e}",
+                "自动重启客户端 {} 失败: {e}",
                 spec.exe_path.display()
             ))
         })?;
@@ -97,8 +97,8 @@ impl ProcessLauncher for StdProcessLauncher {
     }
 }
 
-/// Default production Win32 window closer using `EnumWindows`, `WM_CLOSE`, and
-/// `WM_QUERYENDSESSION`/`WM_ENDSESSION` fallback for tray-minimized Qt windows.
+/// 默认 Win32 窗口优雅关闭器：先通过 `EnumWindows` 发送 `WM_CLOSE`，
+/// 若最小化到托盘的 Qt 窗口未退出，则回退发送 `WM_QUERYENDSESSION`/`WM_ENDSESSION`。
 #[derive(Debug, Default)]
 pub struct Win32WindowCloser;
 
@@ -306,8 +306,8 @@ impl ThreadDesktopGuard {
         use windows::Win32::System::Threading::GetCurrentThreadId;
 
         let hdesk = open_desktop_for_messages(desktop_name)?;
-        // Capture the thread's original desktop BEFORE SetThreadDesktop(hdesk).
-        // Never call CloseDesktop on handles returned by GetThreadDesktop.
+        // 在调用 SetThreadDesktop(hdesk) 之前先保存线程原桌面句柄。
+        // 注意：绝不能对 GetThreadDesktop 返回的系统句柄调用 CloseDesktop。
         let orig_desktop = unsafe { GetThreadDesktop(GetCurrentThreadId()) }
             .ok()
             .filter(|d| !d.is_invalid());
@@ -341,7 +341,7 @@ impl ThreadDesktopGuard {
 impl Drop for ThreadDesktopGuard {
     fn drop(&mut self) {
         if let Some(Err(err)) = self.restore_and_close_inner() {
-            tracing::warn!("CloseDesktop failed after restoring thread desktop: {err}");
+            tracing::warn!("恢复线程桌面后关闭临时桌面句柄（CloseDesktop）失败: {err}");
         }
     }
 }
@@ -382,8 +382,7 @@ fn send_end_session_other_desktops(closer: &Win32WindowCloser, pids: &[u32]) -> 
         }
         let pids_owned = pids.to_vec();
         let desktop_copy = desktop_name.clone();
-        // Run inside a dedicated thread attached to the target desktop so
-        // SendMessageTimeoutW operates on valid desktop HWNDs.
+        // 在绑定到目标桌面的独立线程中执行，确保 SendMessageTimeoutW 操作有效的桌面窗口句柄。
         let sent = std::thread::spawn(move || {
             let Some(_desktop_guard) = ThreadDesktopGuard::attach(&desktop_copy) else {
                 return 0usize;
@@ -537,8 +536,7 @@ impl WindowCloser for Win32WindowCloser {
     }
 }
 
-/// Coordinates exclusive access per canonical `tdata_path`, isolating and
-/// gracefully closing/relaunching only the matching running client instance.
+/// 按规范化 `tdata_path` 协调独占访问，仅优雅关闭并恢复匹配的客户端实例，不干扰其他客户端。
 pub struct ProcessGuard {
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     inspector: Arc<dyn ProcessInspector>,
@@ -652,7 +650,7 @@ impl ProcessGuard {
             .or(opts.fallback_exe_path)
             .ok_or_else(|| {
                 AppError::ProcessGuard(format!(
-                    "cannot close running client {} without executable path for relaunch",
+                    "缺少客户端 {} 的可执行文件路径，无法在关闭后自动恢复，已拒绝关闭",
                     opts.client_id
                 ))
             })?;
@@ -669,8 +667,7 @@ impl ProcessGuard {
             working_dir,
         };
 
-        // Arm relaunch before sending close signals so cancellation/errors after
-        // closing begins never leave the client un-relaunched.
+        // 发送关闭信号前先激活自动重启守卫，确保关闭过程中发生取消或错误时仍能自动恢复原客户端。
         let mut arm = RelaunchArm {
             spec: Some(spec.clone()),
             launcher: Arc::clone(&self.launcher),
@@ -697,11 +694,10 @@ impl ProcessGuard {
         }
 
         if !alive.is_empty() {
-            // Process refused graceful exit and is still running; disarm relaunch so
-            // we do not spawn a duplicate instance and fail safely before MTProto.
+            // 目标进程拒绝优雅退出且仍在运行：解除重启守卫以免启动重复实例，并在连接 MTProto 前安全报错返回。
             let _ = arm.spec.take();
             return Err(AppError::ProcessGuard(format!(
-                "client {} did not exit gracefully (remaining pids: {alive:?})",
+                "客户端 {} 未能在超时内优雅退出（残留 PID: {alive:?}）",
                 opts.client_id
             )));
         }
@@ -766,7 +762,7 @@ where
         res = &mut handle => match res {
             Ok(inner) => inner,
             Err(join_err) => Err(AppError::ProcessGuard(format!(
-                "blocking process guard task failed: {join_err}"
+                "进程守护阻塞任务执行异常: {join_err}"
             ))),
         },
     }
@@ -785,10 +781,10 @@ impl Drop for RelaunchArm {
     }
 }
 
-/// RAII lease guarding exclusive MTProto access to a client's `tdata` directory.
+/// 独占访问指定客户端 `tdata` 目录的 RAII 租约。
 ///
-/// Guarantees automatic client relaunch on both [`ClientSessionLease::release`]
-/// and synchronous [`Drop`] (including cancellation and error unwinding).
+/// 无论显式调用 [`ClientSessionLease::release`] 还是因取消/异常触发同步 [`Drop`]，
+/// 均保证按原路径和参数自动重启被关闭的客户端。
 pub struct ClientSessionLease {
     relaunch_spec: Option<RelaunchSpec>,
     launcher: Arc<dyn ProcessLauncher>,
@@ -1002,7 +998,7 @@ mod tests {
             assert_eq!(*closer.wm_close_pids.lock().unwrap(), vec![111]);
             assert!(closer.is_pid_alive(222), "other client must stay untouched");
             assert!(launcher.launched.lock().unwrap().is_empty());
-        } // Drop triggers synchronous relaunch!
+        } // 离开作用域触发 Drop 同步重启原客户端
 
         let launched = launcher.launched.lock().unwrap();
         assert_eq!(launched.len(), 1);
@@ -1070,11 +1066,11 @@ mod tests {
             .await;
         assert!(matches!(res, Err(AppError::Cancelled)));
         assert!(started.elapsed() < Duration::from_secs(2));
-        // Tray fallback (WM_ENDSESSION) ran and RelaunchArm relaunched on cancellation!
+        // 托盘回退关闭（WM_ENDSESSION）已生效，且取消时由 RelaunchArm 自动恢复了客户端
         assert_eq!(*closer.end_session_pids.lock().unwrap(), vec![333]);
         assert_eq!(launcher.launched.lock().unwrap().len(), 1);
 
-        // Verify per-client mutex serializes concurrent access to the same tdata.
+        // 验证按客户端隔离的互斥锁会串行化对同一 tdata 目录的并发访问。
         let lock = guard.lock_for(&tdata);
         let held = lock.lock_owned().await;
         let second_acquired = Arc::new(AtomicBool::new(false));
@@ -1109,8 +1105,8 @@ mod tests {
         use windows::core::PCWSTR;
 
         static MODE_CODE: AtomicUsize = AtomicUsize::new(0);
-        // 0 = wm_close exits, 1 = ignore wm_close & exit on end_session, 2 = hang both,
-        // 3 = 4 HWNDs ignoring wm_close and stalling 800ms/1200ms on end_session
+        // 测试模式：0=响应 WM_CLOSE 退出，1=忽略 WM_CLOSE 并在 WM_ENDSESSION 退出，2=两者均挂起，
+        // 3=创建 4 个窗口忽略 WM_CLOSE 并在 WM_ENDSESSION 阻塞 800ms/1200ms
         let code = match mode.as_str() {
             "wm_close" => 0,
             "end_session" => 1,
@@ -1119,7 +1115,7 @@ mod tests {
         };
         MODE_CODE.store(code, Ordering::SeqCst);
 
-        // Safety watchdog so a test child can never outlive 15s.
+        // 安全看门狗：确保测试辅助子进程最长存活不超过 15 秒。
         std::thread::spawn(|| {
             std::thread::sleep(Duration::from_secs(15));
             std::process::exit(0);
@@ -1249,7 +1245,7 @@ mod tests {
         let temp = TempDir::new().expect("temp dir");
         let closer = Win32WindowCloser;
 
-        // 1. WM_CLOSE exits cleanly
+        // 1. WM_CLOSE 正常退出
         let ready1 = temp.path().join("ready1.txt");
         let mut child1 = spawn_win32_window_child("wm_close", &ready1);
         let pid1 = child1.0.as_ref().unwrap().id();
@@ -1263,7 +1259,7 @@ mod tests {
         assert!(!closer.is_pid_alive(pid1));
         let _ = child1.0.take().unwrap().wait();
 
-        // 2. Tray mode ignores WM_CLOSE, exits on WM_QUERYENDSESSION/WM_ENDSESSION
+        // 2. 托盘模式忽略 WM_CLOSE，经 WM_QUERYENDSESSION/WM_ENDSESSION 退出
         let ready2 = temp.path().join("ready2.txt");
         let mut child2 = spawn_win32_window_child("end_session", &ready2);
         let pid2 = child2.0.as_ref().unwrap().id();
@@ -1279,7 +1275,7 @@ mod tests {
         assert!(!closer.is_pid_alive(pid2));
         let _ = child2.0.take().unwrap().wait();
 
-        // 3. Hang mode ignores both; ProcessGuard errors cleanly without hanging
+        // 3. 挂起模式同时忽略两种信号，ProcessGuard 应超时返回错误而非卡死
         let ready3 = temp.path().join("ready3.txt");
         let client_dir = temp.path().join("HangClient");
         let tdata = client_dir.join("tdata");
@@ -1356,7 +1352,7 @@ mod tests {
             format!("'{}'", client_dir.display()),
         ];
 
-        // Spawn harmless powershell child with `-workdir <client_dir>` and inspect via real SysinfoProcessInspector.
+        // 启动带 `-workdir <client_dir>` 参数的无害 PowerShell 子进程，验证真实 SysinfoProcessInspector 识别能力。
         let child = Command::new("powershell.exe")
             .args(&ps_args)
             .stdin(Stdio::null())
@@ -1383,7 +1379,7 @@ mod tests {
         }
         assert!(matched, "SysinfoProcessInspector must match -workdir on test child");
 
-        // Test StdProcessLauncher real spawn + arg preservation
+        // 验证 StdProcessLauncher 真实拉起进程并完整保留原始启动参数
         let marker_relaunch = temp.path().join("std_launcher_marker.txt");
         let relaunch_script = format!(
             "& {{ param([Parameter(ValueFromRemainingArguments=$true)]$r); ($r -join '|') | Set-Content -Path '{}' }}",
@@ -1464,7 +1460,7 @@ mod tests {
         assert!(!lease.release().await.expect("release idle lease"));
         assert!(launcher.launched.lock().unwrap().is_empty());
 
-        // Now test explicit release() when a matching process WAS closed.
+        // 接着验证在确实关闭过匹配进程时显式调用 release() 自动恢复的行为。
         let running_inspector = Arc::new(MockInspector {
             processes: Mutex::new(vec![DiscoveryProcessInfo {
                 pid: 777,
@@ -1627,7 +1623,7 @@ mod tests {
             .await;
         let elapsed = started.elapsed();
 
-        // Terminate the hung helper child immediately so blocking Win32 calls unblock.
+        // 立即终止处于挂起状态的测试辅助进程，让阻塞中的 Win32 调用立刻返回。
         drop(child);
 
         assert!(

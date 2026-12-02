@@ -17,6 +17,26 @@
 - **凭据加密与内存清零**：认证密钥（`auth_key`）与本地密码仅在内存中短暂存在，并在释放时通过 `zeroize` 擦除；带认证信息的自定义代理 URL 在写入本地 SQLite 前经由 Windows DPAPI（`CryptProtectData`）加密封装，且 IPC 返回至前端界面时仅显示脱敏占位串（`***@`），错误日志与前端均不暴露明文密钥、密码或代理凭据。
 - **严格安全边界与进程隔离**：桌面端启用严格 CSP 策略；同步或导出需要独占同一 `tdata` 目录时，仅优雅关闭匹配该目录的客户端进程（不强制终止）并在结束或取消后按原可执行文件路径与启动参数自动恢复，不干扰其他独立客户端。
 
+## 项目结构导览
+
+```text
+tg-archive/
+├── src/                           # React 19 + TypeScript 桌面端前端
+│   ├── components/                # 侧边栏、虚拟化会话列表、导出面板、导出历史与弹窗组件
+│   ├── stores/appStore.ts         # Zustand 全局状态、请求防竞态与任务进度调度
+│   ├── lib/                       # IPC 封装、本地偏好持久化、弹窗无障碍 Hook 与格式化工具
+│   └── __tests__/                 # Vitest 前端状态与组件单元测试
+├── src-tauri/                     # Tauri v2 + Rust 后端核心
+│   ├── src/commands.rs            # Tauri IPC 命令入口与真实路由契约测试
+│   ├── src/security.rs            # Windows DPAPI 代理凭据加解密与脱敏封装
+│   ├── src/db/store.rs            # SQLite 离线缓存、导出水位线与运行历史存储
+│   ├── src/discovery/             # 多来源客户端扫描、.lnk 解析与 RAII 进程守护
+│   ├── src/telegram/              # tdata 桥接、代理中继、活跃会话筛选与模块化导出器（exporter/）
+│   ├── src/formatter/             # 归档包结构生成、Windows MAX_PATH 处理与原子写盘
+│   └── patches/hermes-tdata/      # 本地补丁版 tdata 解析库（含密钥内存清零增强）
+└── tests/                         # Tier 1–4 端到端离线测试套与 Rust 探针工程
+```
+
 ## 使用流程与输出包结构
 
 ### 基本使用流程
@@ -70,6 +90,12 @@ cd ..
 node tests/run_e2e.mjs --self-check
 node tests/run_e2e.mjs
 
-# 构建调试版桌面二进制
+# 构建发布版独立可执行文件（输出至 src-tauri/target/release/tg-archive.exe）
+pnpm tauri build --no-bundle
+
+# 构建完整 Windows 安装包（需本机具备 WiX / NSIS 工具链）
+pnpm tauri build
+
+# 构建调试版桌面二进制（输出至 src-tauri/target/debug/tg-archive.exe）
 pnpm tauri build --debug --no-bundle
 ```

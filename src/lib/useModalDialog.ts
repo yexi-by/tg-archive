@@ -10,11 +10,11 @@ const FOCUSABLE_SELECTOR = [
 ].join(", ");
 
 /**
- * Provides desktop-grade modal accessibility:
- * - Saves previously focused element and restores focus on unmount
- * - Auto-focuses first focusable element inside the dialog if nothing inside is focused
- * - Traps Tab / Shift+Tab focus within the modal
- * - Closes on Escape key unless disabled
+ * 为桌面端弹窗提供完整的无障碍与键盘交互支持：
+ * - 打开时记录当前焦点元素，卸载后自动恢复原焦点
+ * - 若焦点未落在弹窗内部，自动聚焦首个可聚焦控件
+ * - 通过 Tab / Shift+Tab 将焦点循环限制在弹窗内部
+ * - 允许关闭时支持按 Escape 键退出
  */
 export function useModalDialog(
   dialogRef: RefObject<HTMLElement | null>,

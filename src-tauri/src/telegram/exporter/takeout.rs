@@ -145,8 +145,8 @@ pub(super) struct LiveTelegramDriver<'a> {
 impl<'a> HistoryRpcDriver for LiveTelegramDriver<'a> {
     async fn init_takeout(&self, cancel: &CancellationToken) -> AppResult<Result<i64, String>> {
         let client = self.handle.client();
-        // CRITICAL Layer 233 TL rule: `files` and `file_max_size` share `flags.5`.
-        // Always set `files: false, file_max_size: None` so bit 5 is never serialized without an i64 payload.
+        // 关键 Layer 233 TL 协议约束：`files` 与 `file_max_size` 共用 `flags.5`。
+        // 必须始终设置 `files: false, file_max_size: None`，避免在缺少 i64 负载时误置第 5 位。
         let req = tl::functions::account::InitTakeoutSession {
             contacts: false,
             message_users: true,

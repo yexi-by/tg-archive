@@ -30,7 +30,7 @@ impl FromStr for ProxyMode {
             "system" => Ok(Self::System),
             "direct" => Ok(Self::Direct),
             "custom" => Ok(Self::Custom),
-            other => Err(format!("unknown proxy mode: {other}")),
+            other => Err(format!("未知的代理模式: {other}")),
         }
     }
 }
@@ -79,7 +79,7 @@ impl FromStr for ChatType {
             "basic_group" => Ok(Self::BasicGroup),
             "channel" => Ok(Self::Channel),
             "direct_message" => Ok(Self::DirectMessage),
-            other => Err(format!("unknown chat type: {other}")),
+            other => Err(format!("未知的会话类型: {other}")),
         }
     }
 }

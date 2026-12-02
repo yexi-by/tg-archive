@@ -20,35 +20,35 @@ import { validateWindowsSafePath } from '../helpers/schema_validator.mjs';
 import { readRustModuleSource, stripRustComments, stripRustCommentsAndTests } from '../helpers/rust_lexer.mjs';
 
 export const SUITE_CASES = Object.freeze([
-  // F9: Batch Export Boundaries
+  // F9：批量导出边界条件
   { id: 'T2-F9-01', tier: 2, feature: 'F9', description: 'InitTakeoutSession flood/error triggers GetHistory fallback cleanly without aborting export' },
   { id: 'T2-F9-02', tier: 2, feature: 'F9', description: '0-message date range completes cleanly without error or false watermark advancement' },
   { id: 'T2-F9-03', tier: 2, feature: 'F9', description: 'Incremental watermark equal/regressive msg_id skipped monotonically (0 new messages)' },
   { id: 'T2-F9-04', tier: 2, feature: 'F9', description: 'Missing or deleted reply target message falls back gracefully without panic' },
   { id: 'T2-F9-05', tier: 2, feature: 'F9', description: 'Deleted or unknown sender resolves to safe fallback label without unwrap() panic' },
 
-  // F10: Media Filtering & Download Boundaries
+  // F10：媒体策略与下载边界条件
   { id: 'T2-F10-01', tier: 2, feature: 'F10', description: '0-byte media attachment handled cleanly without divide-by-zero or crash' },
   { id: 'T2-F10-02', tier: 2, feature: 'F10', description: 'u64 byte limit boundary (size <= limit vs limit + 1) avoids u32 overflow' },
   { id: 'T2-F10-03', tier: 2, feature: 'F10', description: 'max_file_size_mb == 0 allows unlimited media except MetadataOnly (0 files downloaded)' },
   { id: 'T2-F10-04', tier: 2, feature: 'F10', description: 'Per-file download error isolated and partial temp files cleaned without aborting batch' },
   { id: 'T2-F10-05', tier: 2, feature: 'F10', description: 'Duplicate media filenames inside media/ deduplicated deterministically without overwrite' },
 
-  // F11: Cancellation & Relaunch Boundaries
+  // F11：取消与重启恢复边界条件
   { id: 'T2-F11-01', tier: 2, feature: 'F11', description: 'Cancellation before first dialog yields 0 exported dialogs and cancelled summary' },
   { id: 'T2-F11-02', tier: 2, feature: 'F11', description: 'CancellationToken aborts mid-download and drops ClientSessionLease within < 3 seconds' },
   { id: 'T2-F11-03', tier: 2, feature: 'F11', description: 'Repeated cancel_active_task() calls are idempotent without panic' },
   { id: 'T2-F11-04', tier: 2, feature: 'F11', description: 'cancel_active_task() when idle returns Ok(()) cleanly' },
   { id: 'T2-F11-05', tier: 2, feature: 'F11', description: 'Bounded timeout on quit() + RAII Drop guarantees relaunch even on hung socket' },
 
-  // F12: Bundle & Windows Path Sanitization Boundaries
+  // F12：归档包与 Windows 路径清洗边界条件
   { id: 'T2-F12-01', tier: 2, feature: 'F12', description: 'All 22 Windows reserved device names (CON..LPT9 incl. extensions) prefixed safely' },
   { id: 'T2-F12-02', tier: 2, feature: 'F12', description: 'Windows illegal chars (< > : " / \\ | ? *) and control chars (< 0x20) stripped/replaced' },
   { id: 'T2-F12-03', tier: 2, feature: 'F12', description: 'Trailing dots and spaces stripped from path segments and filename stems' },
   { id: 'T2-F12-04', tier: 2, feature: 'F12', description: 'MAX_PATH safe truncation preserves file extension with deterministic hash suffix' },
   { id: 'T2-F12-05', tier: 2, feature: 'F12', description: 'Empty, whitespace-only, or emoji-only chat titles fall back to deterministic safe stem' },
 
-  // F14: Hygiene, Secret Detection & Live Gate Boundaries
+  // F14：仓库脱敏、密钥检测与实网门禁边界条件
   { id: 'T2-F14-01', tier: 2, feature: 'F14', description: 'Product text files pass assertR5Neutral and boundary matcher catches path/key leaks' },
   { id: 'T2-F14-02', tier: 2, feature: 'F14', description: 'Tracked files and dist/assets/*.{js,css} (if built) contain zero personal local paths' },
   { id: 'T2-F14-03', tier: 2, feature: 'F14', description: 'Tracked files contain zero 512-hex / 340+ base64 key blocks & DB/errors leak zero secrets' },
@@ -155,7 +155,7 @@ function walkSubdirFiles(relDir) {
 }
 
 if (process.env.TG_ARCHIVE_E2E_LIST_ONLY !== '1') {
-  // ---------------- F9 Boundaries ----------------
+  // ---------------- F9 边界验证 ----------------
   test('T2-F9-01 [F9] InitTakeoutSession flood/error triggers GetHistory fallback cleanly', () => {
     const res = runCargoTestFilter(
       srcTauriDir(),
@@ -199,7 +199,7 @@ if (process.env.TG_ARCHIVE_E2E_LIST_ONLY !== '1') {
     assert.equal(res.totalPassed, 1);
   });
 
-  // ---------------- F10 Boundaries ----------------
+  // ---------------- F10 边界验证 ----------------
   test('T2-F10-01 [F10] 0-byte media attachment handled cleanly without divide-by-zero', () => {
     const probe = runExportProbe('e2e_f10_zero_byte_media_boundary');
     assert.equal(probe.totalPassed, 1);
@@ -261,7 +261,7 @@ if (process.env.TG_ARCHIVE_E2E_LIST_ONLY !== '1') {
     assert.equal(fmtBudgets.totalPassed, 1);
   });
 
-  // ---------------- F11 Boundaries ----------------
+  // ---------------- F11 边界验证 ----------------
   test('T2-F11-01 [F11] Cancellation before first dialog yields 0 exported dialogs and cancelled summary', () => {
     const probe = runExportProbe('e2e_f11_cancelled_error_and_partial_run_persistence');
     assert.equal(probe.totalPassed, 1);
@@ -358,7 +358,7 @@ if (process.env.TG_ARCHIVE_E2E_LIST_ONLY !== '1') {
     assert(guardRes.totalPassed >= 1);
   });
 
-  // ---------------- F12 Boundaries ----------------
+  // ---------------- F12 边界验证 ----------------
   test('T2-F12-01 [F12] Windows reserved device names (CON..LPT9) prefixed safely', async () => {
     const res = runCargoTestFilter(
       srcTauriDir(),
@@ -447,7 +447,7 @@ if (process.env.TG_ARCHIVE_E2E_LIST_ONLY !== '1') {
     assert.equal(probe.totalPassed, 1);
   });
 
-  // ---------------- F14 Boundaries ----------------
+  // ---------------- F14 边界验证 ----------------
   test('T2-F14-01 [F14] Product files pass assertR5Neutral and boundary matcher catches path/key leaks', () => {
     const targets = [
       'README.md',
@@ -467,7 +467,7 @@ if (process.env.TG_ARCHIVE_E2E_LIST_ONLY !== '1') {
     }
     assert(scanned >= 5, `expected >= 5 product text files, scanned ${scanned}`);
 
-    // Boundary checks ensuring assertR5Neutral catches personal paths & 512-hex keys while allowing neutral tokens
+    // 边界校验：确保 assertR5Neutral 准确拦截个人路径与 512 位十六进制密钥，同时放行中性词元
     assert.throws(
       () => assertR5Neutral(['C:', 'Users', 'CaseUser', 'Documents'].join('\\'), 'bva-win-path'),
       /R5 violation/,

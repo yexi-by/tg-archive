@@ -101,6 +101,6 @@ export function saveUiPreferences(prefs: UiPreferences): void {
   try {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(prefs));
   } catch {
-    // Ignore storage quota or private-mode failures cleanly.
+    // 忽略本地存储配额不足或隐私模式下的写入失败
   }
 }

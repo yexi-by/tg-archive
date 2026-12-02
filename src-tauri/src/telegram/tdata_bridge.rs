@@ -13,16 +13,15 @@ use zeroize::Zeroizing;
 use crate::error::{AppError, AppResult};
 use crate::models::AccountSlot;
 
-/// Official Telegram Desktop `api_id` used for `tdata` session bridging.
+/// 用于 `tdata` 会话桥接的官方 Telegram Desktop `api_id`。
 pub const TELEGRAM_DESKTOP_API_ID: i32 = 2040;
 
 const TDATA_MAGIC: [u8; 4] = *b"TDF$";
 
-/// Thread-safe, in-memory store for user-supplied Local Passcodes.
+/// 线程安全的内存本地密码保险库。
 ///
-/// Passcodes are wrapped in [`Zeroizing<String>`] so memory is scrubbed when an
-/// entry is removed, overwritten, or dropped. Passcodes are never persisted to
-/// disk or included in debug logs.
+/// 密码统一由 [`Zeroizing<String>`] 封装，在移除、覆盖或释放时自动清零内存；
+/// 绝不落盘，也不输出到调试日志。
 #[derive(Default)]
 pub struct PasscodeVault {
     entries: RwLock<HashMap<String, Zeroizing<String>>>,
@@ -90,7 +89,7 @@ impl fmt::Debug for PasscodeVault {
     }
 }
 
-/// Result of inspecting a `tdata` directory for account metadata and lock state.
+/// 检查 `tdata` 目录后的账号元数据与本地密码锁定状态。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TdataInspection {
     Unlocked {
@@ -100,7 +99,7 @@ pub enum TdataInspection {
     PasscodeRequired,
 }
 
-/// Decrypted account slot paired with an in-memory `grammers-session` 0.12 session.
+/// 已解密的账号槽位及对应的 `grammers-session` 0.12 内存会话。
 pub struct TdataAccountSession {
     pub slot: AccountSlot,
     pub session: Arc<MemorySession>,
@@ -115,7 +114,7 @@ impl fmt::Debug for TdataAccountSession {
     }
 }
 
-/// Inspects a `tdata` directory without touching `%APPDATA%` or `%LOCALAPPDATA%` defaults.
+/// 检查指定 `tdata` 目录，不访问 `%APPDATA%` 或 `%LOCALAPPDATA%` 默认路径。
 pub fn inspect_tdata(
     client_id: &str,
     tdata_path: &Path,
@@ -144,7 +143,7 @@ pub fn inspect_tdata(
     }
 }
 
-/// Opens a `tdata` directory and bridges all valid account slots to `MemorySession`.
+/// 打开 `tdata` 目录，并将全部有效账号槽位桥接为 `MemorySession`。
 pub fn load_tdata_sessions(
     client_id: &str,
     tdata_path: &Path,
@@ -160,7 +159,7 @@ pub fn load_tdata_sessions(
     Ok(sessions)
 }
 
-/// Opens a `tdata` directory and returns the `MemorySession` for a specific `target_user_id`.
+/// 打开 `tdata` 目录并提取指定 `target_user_id` 对应的 `MemorySession`。
 pub fn load_account_session(
     client_id: &str,
     tdata_path: &Path,
@@ -173,14 +172,14 @@ pub fn load_account_session(
         .find(|s| s.slot.user_id == target_user_id)
         .ok_or_else(|| {
             AppError::NotFound(format!(
-                "account user_id={target_user_id} not found in client {client_id}"
+                "客户端 {client_id} 中未找到账号 user_id={target_user_id}"
             ))
         })
 }
 
-/// Manually bridges a `hermes_tdata::Account` into `grammers_session::SessionData` (0.12).
+/// 手动将 `hermes_tdata::Account` 桥接为 `grammers_session::SessionData`（0.12）。
 ///
-/// Validates `dc_id` (`1..=5`), `user_id` (`> 0`), and non-zero `auth_key` bytes.
+/// 校验 `dc_id`（`1..=5`）、`user_id`（`> 0`）及非全零的 `auth_key` 字节。
 pub fn bridge_account_to_session(
     client_id: &str,
     account: &Account,
@@ -191,12 +190,12 @@ pub fn bridge_account_to_session(
 
     if !(1..=5).contains(&dc_id) {
         return Err(AppError::Telegram(format!(
-            "invalid datacenter id {dc_id} for slot {slot_index}"
+            "槽位 {slot_index} 的数据中心编号无效: {dc_id}"
         )));
     }
     if user_id <= 0 {
         return Err(AppError::Telegram(format!(
-            "invalid user id for slot {slot_index}"
+            "槽位 {slot_index} 的用户 ID 无效"
         )));
     }
 
@@ -204,7 +203,7 @@ pub fn bridge_account_to_session(
     let is_all_zero = auth_key.iter().fold(0u8, |acc, &b| acc | b) == 0;
     if is_all_zero {
         return Err(AppError::Telegram(format!(
-            "empty auth key for slot {slot_index}"
+            "槽位 {slot_index} 的认证密钥为空"
         )));
     }
 
@@ -214,7 +213,7 @@ pub fn bridge_account_to_session(
     };
 
     let dc_opt = session_data.dc_options.get_mut(&dc_id).ok_or_else(|| {
-        AppError::Telegram(format!("missing dc option for datacenter {dc_id}"))
+        AppError::Telegram(format!("缺少数据中心 {dc_id} 的连接配置"))
     })?;
     dc_opt.auth_key = Some(*auth_key);
 
@@ -258,7 +257,7 @@ fn map_hermes_error(
             AppError::KeyFileNotFound(tdata_path.display().to_string())
         }
         HermesError::FolderNotFound { .. } | HermesError::FileNotFound { .. } => {
-            AppError::NotFound(format!("tdata path not found: {}", tdata_path.display()))
+            AppError::NotFound(format!("未找到 tdata 目录: {}", tdata_path.display()))
         }
         HermesError::PasscodeRequired => AppError::PasscodeRequired {
             client_id: client_id.to_string(),
@@ -300,33 +299,32 @@ fn map_hermes_error(
     }
 }
 
-/// Checks the `TDF$` container header and trailing MD5 digest of `key_data` / `key_datas`.
+/// 校验 `key_data` / `key_datas` 的 `TDF$` 文件头与尾部 MD5 校验和。
 ///
-/// This distinguishes corrupted container files from passcode-locked `tdata`, since
-/// `hermes-tdata` returns `Error::ChecksumMismatch` for both cases.
+/// 用于区分文件损坏与本地密码锁定（`hermes-tdata` 在两种情况下都会返回 `Error::ChecksumMismatch`）。
 fn verify_key_file_tdf_checksum(tdata_path: &Path) -> Result<(), String> {
     let primary = tdata_path.join("key_data");
     let backup = tdata_path.join("key_datas");
     let bytes = if primary.is_file() {
-        fs::read(&primary).map_err(|e| format!("failed to read key file: {e}"))?
+        fs::read(&primary).map_err(|e| format!("读取密钥索引文件失败: {e}"))?
     } else if backup.is_file() {
-        fs::read(&backup).map_err(|e| format!("failed to read key file: {e}"))?
+        fs::read(&backup).map_err(|e| format!("读取密钥索引文件失败: {e}"))?
     } else {
         return Ok(());
     };
 
     if bytes.len() < 24 || bytes[..4] != TDATA_MAGIC {
-        return Err("corrupted tdata key file header".to_string());
+        return Err("tdata 密钥索引文件头损坏".to_string());
     }
 
     let version_bytes: [u8; 4] = bytes[4..8]
         .try_into()
-        .map_err(|_| "corrupted tdata key file version".to_string())?;
+        .map_err(|_| "tdata 密钥索引文件版本字段损坏".to_string())?;
     let payload_end = bytes.len() - 16;
     let payload = &bytes[8..payload_end];
     let file_md5 = &bytes[payload_end..];
     let data_size = u32::try_from(payload.len())
-        .map_err(|_| "tdata key file payload too large".to_string())?;
+        .map_err(|_| "tdata 密钥索引文件体积超出限制".to_string())?;
 
     let mut md5_input = Vec::with_capacity(payload.len() + 12);
     md5_input.extend_from_slice(payload);
@@ -336,12 +334,12 @@ fn verify_key_file_tdf_checksum(tdata_path: &Path) -> Result<(), String> {
 
     let computed = md5_digest(&md5_input);
     if computed.as_slice() != file_md5 {
-        return Err("corrupted tdata key file checksum".to_string());
+        return Err("tdata 密钥索引文件校验和损坏".to_string());
     }
     Ok(())
 }
 
-/// RFC 1321 MD5 digest via RustCrypto `md-5` used solely for verifying `TDF$` file-container trailers.
+/// 基于 RustCrypto `md-5` 计算标准 MD5 摘要，仅用于校验 `TDF$` 容器文件尾部校验和。
 fn md5_digest(input: &[u8]) -> [u8; 16] {
     use md5::{Digest, Md5};
 
@@ -433,7 +431,7 @@ pub(crate) mod tests {
                 auth_serialized.extend_from_slice(&(-1i32).to_be_bytes());
                 auth_serialized.extend_from_slice(&acc.user_id.to_be_bytes());
                 auth_serialized.extend_from_slice(&acc.dc_id.to_be_bytes());
-                auth_serialized.extend_from_slice(&1i32.to_be_bytes()); // keys_count
+                auth_serialized.extend_from_slice(&1i32.to_be_bytes()); // 密钥数量（keys_count）
                 auth_serialized.extend_from_slice(&acc.dc_id.to_be_bytes());
                 auth_serialized.extend_from_slice(&acc.auth_key);
 
@@ -747,7 +745,7 @@ pub(crate) mod tests {
         let key_path = corrupt_dir.path().join("key_datas");
         let mut raw = fs::read(&key_path).expect("read key_datas");
         let last = raw.len() - 1;
-        raw[last] ^= 0xFF; // corrupt trailing TDF$ MD5 checksum
+        raw[last] ^= 0xFF; // 故意破坏尾部 TDF$ MD5 校验和
         fs::write(&key_path, raw).expect("write corrupted key_datas");
 
         let corrupt_err = inspect_tdata("client_corrupt", corrupt_dir.path(), None).unwrap_err();
@@ -765,7 +763,7 @@ pub(crate) mod tests {
         let err_load = load_tdata_sessions("client_zero", zero_dir.path(), None).unwrap_err();
         assert!(matches!(err_load, AppError::NoAccounts(ref cid) if cid == "client_zero"));
 
-        // 1-account key_datas with missing MTP slot file must also map to NoAccounts.
+        // 含 1 个槽位但缺少 MTP 槽位文件的 key_datas 也必须映射为 NoAccounts。
         let missing_slot_dir = SyntheticTdataBuilder::new()
             .add_account(0, 2, 100_001, [0x42u8; 256])
             .build();

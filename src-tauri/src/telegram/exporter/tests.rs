@@ -145,13 +145,13 @@ async fn validates_inputs_deduplicates_targets_and_groups_by_client() {
     let guard = ProcessGuard::new();
     let sink = VecExportProgressSink::new();
 
-    // Empty targets
+    // 空导出目标列表
     let err = export_batch(&store, &vault, &guard, &base_req, &sink, CancellationToken::new())
         .await
         .unwrap_err();
     assert!(matches!(err, AppError::InvalidInput(_)));
 
-    // Empty output_dir
+    // 空导出目录路径
     let empty_out = ExportTaskRequest {
         targets: vec![ExportTarget {
             account_id: "c1:100001".to_string(),
@@ -165,7 +165,7 @@ async fn validates_inputs_deduplicates_targets_and_groups_by_client() {
         Err(AppError::InvalidInput(_))
     ));
 
-    // start_ts > end_ts
+    // 起止时间倒置（start_ts > end_ts）
     let bad_dates = ExportTaskRequest {
         targets: vec![ExportTarget {
             account_id: "c1:100001".to_string(),
@@ -180,7 +180,7 @@ async fn validates_inputs_deduplicates_targets_and_groups_by_client() {
         Err(AppError::InvalidInput(_))
     ));
 
-    // Unknown account
+    // 未知账号 ID
     let unknown_acc = ExportTaskRequest {
         targets: vec![ExportTarget {
             account_id: "missing:999".to_string(),
@@ -193,7 +193,7 @@ async fn validates_inputs_deduplicates_targets_and_groups_by_client() {
         Err(AppError::NotFound(_))
     ));
 
-    // Deduplication + client grouping
+    // 目标去重与按客户端确定性分组
     let grouped_req = ExportTaskRequest {
         targets: vec![
             ExportTarget {
@@ -298,7 +298,7 @@ async fn fails_fast_on_passcode_before_closing_running_client() {
     let vault = PasscodeVault::new();
     let sink = VecExportProgressSink::new();
 
-    // Missing passcode -> PasscodeRequired, 0 WM_CLOSE, 0 launches
+    // 未提供本地密码 -> 返回 PasscodeRequired，且不触发 WM_CLOSE 或重启
     let err1 = export_batch(&store, &vault, &guard, &req, &sink, CancellationToken::new())
         .await
         .unwrap_err();
@@ -306,7 +306,7 @@ async fn fails_fast_on_passcode_before_closing_running_client() {
     assert_eq!(closer.wm_close_calls.load(Ordering::SeqCst), 0);
     assert!(launcher.launched.lock().unwrap().is_empty());
 
-    // Wrong passcode -> InvalidPasscode, 0 WM_CLOSE, 0 launches
+    // 本地密码错误 -> 返回 InvalidPasscode，且不触发 WM_CLOSE 或重启
     vault.set_passcode("c_locked", "wrong-pass");
     let err2 = export_batch(&store, &vault, &guard, &req, &sink, CancellationToken::new())
         .await
@@ -575,7 +575,7 @@ async fn takeout_fallback_pagination_watermark_speakers_and_reply_snippets() {
     };
     let peer_ref = PeerId::channel_unchecked(9001).to_ambient_ref();
 
-    // Case A: InitTakeoutSession returns TAKEOUT_INIT_DELAY_3600 -> falls back cleanly to direct GetHistory
+    // 用例 A：InitTakeoutSession 返回 TAKEOUT_INIT_DELAY_3600 -> 平滑降级为常规 GetHistory
     let mut pages_a = HashMap::new();
     pages_a.insert(
         0,
@@ -661,7 +661,7 @@ async fn takeout_fallback_pagination_watermark_speakers_and_reply_snippets() {
             tl::types::messages::Messages {
                 messages: vec![make_raw_msg(
                     20,
-                    900, // Below start_ts = 1000 -> triggers stop
+                    900, // 早于 start_ts = 1000 -> 触发翻页终止
                     Some(100_002),
                     false,
                     false,
@@ -721,12 +721,12 @@ async fn takeout_fallback_pagination_watermark_speakers_and_reply_snippets() {
     assert_eq!(snippet.chars().count(), 81);
     assert_eq!(res_a.max_exported_msg_id, Some(30));
 
-    // Verify offset_date is non-zero on page 1 and 0 on page 2
+    // 验证第 1 页 offset_date 非零、第 2 页复位为 0
     let recorded_calls = driver_a.history_pages.lock().unwrap().clone();
     assert_eq!(recorded_calls[0], (None, 0, 2_001));
     assert_eq!(recorded_calls[1], (None, 25, 0));
 
-    // Case B: Mid-stream TAKEOUT_INVALID switches transparently + retries page cleanly
+    // 用例 B：拉取中途收到 TAKEOUT_INVALID -> 透明切换至常规 GetHistory 并重试当前页
     let mut pages_b = HashMap::new();
     pages_b.insert(
         0,
@@ -740,7 +740,7 @@ async fn takeout_fallback_pagination_watermark_speakers_and_reply_snippets() {
                     false,
                     None,
                     "直连重试成功",
-                    Some(999), // missing/deleted reply -> degrades gracefully to None
+                    Some(999), // 缺失或已删除的被回复消息 -> 平滑降级为 None
                     None,
                     None,
                 )],
@@ -783,7 +783,7 @@ async fn takeout_fallback_pagination_watermark_speakers_and_reply_snippets() {
     let calls_b = driver_b.history_pages.lock().unwrap().clone();
     assert_eq!(calls_b, vec![(Some(777), 0, 0), (None, 0, 0)]);
 
-    // Case C: Watermark stopping, DM incoming/outgoing speakers, negative end_ts short-circuit, and FinishTakeoutSession
+    // 用例 C：增量水位线截断、私聊收发发言人映射、负 end_ts 短路及 FinishTakeoutSession 收尾
     let dm_dialog = DialogItem {
         account_id: slot.id.clone(),
         peer_id: 200_001,
@@ -845,7 +845,7 @@ async fn takeout_fallback_pagination_watermark_speakers_and_reply_snippets() {
     assert_eq!(res_c.messages[1].bundle.sender_name.as_deref(), Some("Alice"));
     assert_eq!(res_c.max_exported_msg_id, Some(42));
 
-    // Negative end_ts short-circuits without any RPC call
+    // 负数 end_ts 直接短路返回，不发起任何 RPC 请求
     let neg_res = collect_dialog_history(
         &driver_c,
         &mut takeout_c,
@@ -1079,7 +1079,7 @@ async fn cancellation_aborts_under_3s_relaunches_client_and_preserves_watermarks
 async fn first_rpc_failure_marks_all_account_dialogs_failed_not_completed() {
     use crate::models::ProxyMode;
 
-    // Bind and drop an ephemeral TCP listener so connections fail immediately on first RPC.
+    // 绑定后立即释放临时 TCP 端口，使首次 RPC 连接立刻失败。
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
     let closed_port = listener.local_addr().expect("local addr").port();
     drop(listener);
@@ -1102,8 +1102,8 @@ async fn first_rpc_failure_marks_all_account_dialogs_failed_not_completed() {
         .expect("set closed proxy");
 
     let out_dir = TempDir::new().expect("out dir");
-    // Subcase A: channel peer (-1001234567890) fails in resolve_account_peers
-    // Subcase B: self peer (100_001) skips iter_dialogs and fails in TakeoutSession::init
+    // 子用例 A：频道会话（-1001234567890）在 resolve_account_peers 阶段失败
+    // 子用例 B：本人会话（100_001）跳过 iter_dialogs 并在 TakeoutSession::init 阶段失败
     for (label, targets) in [
         (
             "resolve_peers",
@@ -1319,7 +1319,7 @@ impl MediaDownloadDriver for MockMediaDownloader {
         let _guard = ActiveGuard(&self.active);
         self.max_observed.fetch_max(cur, Ordering::SeqCst);
 
-        // Create the .part file before sleeping so cancel cleanup can also be exercised.
+        // 休眠前先创建 .part 临时文件，以验证取消时自动清理残留分片。
         tokio::fs::write(part_path, vec![b'P'; self.payload_size])
             .await
             .map_err(|e| e.to_string())?;
@@ -1475,7 +1475,7 @@ async fn download_media_concurrency_skip_existing_error_isolation_and_cancel_cle
     let layout = writer.allocate_dialog_layout(&slot, &dialog).expect("layout");
     fs::create_dir_all(&layout.media_dir).expect("create media dir");
 
-    // Pre-create 10_existing.pdf with matching 16-byte size to trigger skip-existing.
+    // 预先创建体积一致（16 字节）的 10_existing.pdf 以触发已存在跳过逻辑。
     let existing_path = layout.media_dir.join("10_existing.pdf");
     fs::write(&existing_path, vec![b'E'; 16]).expect("write existing file");
 
@@ -1527,7 +1527,7 @@ async fn download_media_concurrency_skip_existing_error_isolation_and_cancel_cle
     .expect("dialog export should isolate per-file error");
 
     assert_eq!(exported_msgs, 6);
-    assert_eq!(downloaded_media, 5); // 1 skipped_existing (Downloaded) + 4 newly downloaded
+    assert_eq!(downloaded_media, 5); // 1 个已存在跳过 + 4 个新下载
 
     let invoked = downloader.invoked_doc_ids.lock().unwrap().clone();
     assert!(!invoked.contains(&1), "existing file should not invoke downloader");
@@ -1563,7 +1563,7 @@ async fn download_media_concurrency_skip_existing_error_isolation_and_cancel_cle
         .expect("watermark must advance");
     assert_eq!(wm.last_exported_msg_id, 15);
 
-    // Part B: mid-flight cancellation removes all .part files cleanly
+    // 第二部分：下载中途取消应彻底清理所有 .part 临时文件
     let cancel_dir = temp.path().join("cancel_media_dir");
     fs::create_dir_all(&cancel_dir).unwrap();
     let part_written_notify = Arc::new(tokio::sync::Notify::new());
@@ -1801,7 +1801,7 @@ async fn zero_message_date_range_does_not_advance_watermark() {
             tl::types::messages::Messages {
                 messages: vec![make_raw_msg(
                     150,
-                    1_700, // Below start_ts = 1800 -> zero messages in [1800, 1900]
+                    1_700, // 早于 start_ts = 1800 -> 在 [1800, 1900] 窗口内无消息
                     Some(100_002),
                     false,
                     false,
@@ -1951,7 +1951,7 @@ async fn missing_reply_and_deleted_sender_degrade_without_panic() {
                     make_raw_msg(
                         12,
                         1_975,
-                        Some(999_999), // user absent from users vec
+                        Some(999_999), // users 列表中缺失该用户
                         false,
                         false,
                         None,
@@ -1963,7 +1963,7 @@ async fn missing_reply_and_deleted_sender_degrade_without_panic() {
                     make_raw_msg(
                         11,
                         1_950,
-                        Some(888_888), // User::Empty (deleted account)
+                        Some(888_888), // User::Empty（已注销账号）
                         false,
                         false,
                         None,
@@ -1975,12 +1975,12 @@ async fn missing_reply_and_deleted_sender_degrade_without_panic() {
                     make_raw_msg(
                         10,
                         1_900,
-                        None, // missing / anonymous sender in group
+                        None, // 群组中缺失或匿名发言人
                         false,
                         false,
                         None,
                         "匿名或已注销发送者消息",
-                        Some(9_999), // reply target missing
+                        Some(9_999), // 被回复的目标消息不存在
                         None,
                         None,
                     ),
@@ -2094,14 +2094,14 @@ async fn notify_one_barrier_preserves_wakeup_when_signaled_before_waiter_is_poll
     let cancel = CancellationToken::new();
     let cancel_clone = cancel.clone();
 
-    // Spawn the waiter on the current_thread runtime without yielding first.
+    // 在单线程运行时上派生等待任务且暂不让出调度权。
     let waiter_handle = tokio::spawn(async move {
         waiter_notify.notified().await;
         cancel_clone.cancel();
     });
 
-    // Signal from a blocking OS thread and wait for the blocking thread to finish
-    // BEFORE the current_thread runtime ever polls `waiter_handle`.
+    // 从独立阻塞系统线程提前触发通知并等待其结束，
+    // 发生在 current_thread 运行时首次轮询 `waiter_handle` 之前。
     let signal_notify = Arc::clone(&notify);
     tokio::task::spawn_blocking(move || {
         signal_notify.notify_one();
@@ -2291,7 +2291,7 @@ async fn media_download_retries_multiple_short_flood_waits_up_to_limit() {
     let raw_media = make_raw_doc_media(701, "retry.pdf", 17);
     let media = Media::from_raw(raw_media).expect("parse media");
 
-    // 2 consecutive FLOOD_WAIT errors should succeed on attempt #3 (within MAX_FLOOD_WAIT_ATTEMPTS = 3)
+    // 连续 2 次 FLOOD_WAIT 错误应在第 3 次尝试成功（位于 MAX_FLOOD_WAIT_ATTEMPTS = 3 上限内）
     let downloader = Arc::new(FlakyFloodDownloader {
         attempts: AtomicUsize::new(0),
         fail_times: 2,

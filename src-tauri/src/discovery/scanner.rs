@@ -42,9 +42,8 @@ pub struct DiscoveryConfig {
 }
 
 impl DiscoveryConfig {
-    /// Builds a production discovery configuration from environment variables and
-    /// stored user scan roots. Explicitly resolves `%APPDATA%` instead of using
-    /// `hermes_tdata::TDesktop::from_default()`.
+    /// 根据系统环境变量与用户添加的扫描根目录构造生产环境发现配置。
+    /// 显式解析 `%APPDATA%`，避免调用 `hermes_tdata::TDesktop::from_default()`。
     pub fn from_system(store_roots: &[ScanRoot]) -> Self {
         let appdata_dir = resolve_roaming_appdata_dir();
         let mut shortcut_dirs = Vec::new();
@@ -93,10 +92,10 @@ pub fn resolve_roaming_appdata_dir() -> Option<PathBuf> {
         .map(|profile| PathBuf::from(profile).join("AppData").join("Roaming"))
 }
 
-/// Inspects running OS processes via `sysinfo 0.40`.
+/// 通过 `sysinfo 0.40` 枚举当前运行中的系统进程。
 pub fn collect_running_processes() -> AppResult<Vec<DiscoveryProcessInfo>> {
     let mut sys = System::new()
-        .map_err(|e| AppError::Internal(format!("failed to initialize sysinfo: {e}")))?;
+        .map_err(|e| AppError::Internal(format!("初始化系统进程查询接口（sysinfo）失败: {e}")))?;
     sys.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,
@@ -123,9 +122,9 @@ pub fn collect_running_processes() -> AppResult<Vec<DiscoveryProcessInfo>> {
     Ok(out)
 }
 
-/// Extracts `-workdir` / `--workdir` (including `=` form, quoted or unquoted) from CLI args.
-/// Follows Telegram Desktop's CLI behavior: iterates all arguments and keeps the last valid value,
-/// ignoring dangling flags whose following token starts with `-` (unless explicitly quoted).
+/// 从命令行参数中提取 `-workdir` / `--workdir`（兼容 `=` 写法及带引号/不带引号值）。
+/// 遵循 Telegram Desktop 的参数解析习惯：遍历全部参数并保留最后一个有效值，
+/// 忽略后接以 `-` 开头且未显式加引号参数的悬空选项。
 pub fn parse_workdir_from_args(args: &[String]) -> Option<String> {
     let mut last_workdir: Option<String> = None;
     let mut i = 0usize;
@@ -158,8 +157,7 @@ pub fn parse_workdir_from_args(args: &[String]) -> Option<String> {
     last_workdir
 }
 
-/// Resolves a running process to its target `tdata` directory if it represents
-/// a Telegram Desktop client (including renamed executables and `-workdir`).
+/// 将运行中的进程解析为对应的 `tdata` 目录（兼容重命名可执行文件与 `-workdir` 参数）。
 pub fn resolve_process_candidate(
     proc: &DiscoveryProcessInfo,
     appdata_dir: Option<&Path>,
@@ -235,8 +233,7 @@ struct CandidateRecord {
     is_default_appdata: bool,
 }
 
-/// Scans all configured sources, inspects `tdata` metadata with `vault`, and
-/// merges with `stored_clients` to preserve user settings.
+/// 扫描全部来源，结合密码保险库 `vault` 读取 `tdata` 元数据，并与 `stored_clients` 合并以保留用户配置。
 pub fn scan_clients(
     config: &DiscoveryConfig,
     vault: &PasscodeVault,
@@ -244,7 +241,7 @@ pub fn scan_clients(
 ) -> AppResult<Vec<ClientWithAccounts>> {
     let mut candidates: BTreeMap<String, CandidateRecord> = BTreeMap::new();
 
-    // 1. Running processes
+    // 1. 扫描运行中的客户端进程
     let processes = if let Some(overridden) = &config.override_processes {
         overridden.clone()
     } else if config.include_running_processes {
@@ -278,7 +275,7 @@ pub fn scan_clients(
         }
     }
 
-    // 2. Explicit %APPDATA%\Telegram Desktop\tdata (never TDesktop::from_default())
+    // 2. 显式检查 %APPDATA%\Telegram Desktop\tdata（不调用 TDesktop::from_default()）
     if let Some(default_tdata) = &default_appdata_tdata
         && has_tdata_marker(default_tdata)
     {
@@ -300,7 +297,7 @@ pub fn scan_clients(
         );
     }
 
-    // 3. Windows .lnk shortcuts
+    // 3. 扫描桌面与开始菜单中的 Windows .lnk 快捷方式
     let mut visited_shortcut_dirs: HashMap<PathBuf, usize> = HashMap::new();
     for dir in &config.shortcut_dirs {
         scan_shortcut_dir(
@@ -313,7 +310,7 @@ pub fn scan_clients(
         );
     }
 
-    // 4. User-added scan_roots (depth <= 3, symlink/junction loop safe, per-root min-depth tracking)
+    // 4. 扫描用户自定义的根目录（最大深度 3 层，防符号链接/目录联接环路，按根目录记录最小访问深度）
     let mut visited_scan_dirs: HashMap<PathBuf, usize> = HashMap::new();
     for root in &config.scan_roots {
         scan_root_dir(root, 0, &mut visited_scan_dirs, &mut candidates);
@@ -345,7 +342,7 @@ pub fn scan_clients(
                 Err(AppError::InvalidPasscode { .. }) => (true, false, Vec::new()),
                 Err(err) => {
                     tracing::warn!(
-                        "failed to inspect tdata for client {client_id}: {err}"
+                        "检查客户端 {client_id} 的 tdata 元数据失败: {err}"
                     );
                     (false, false, Vec::new())
                 }
@@ -372,8 +369,7 @@ pub fn scan_clients(
     Ok(merge_with_stored_clients(discovered, stored_clients.to_vec()))
 }
 
-/// Runs discovery against the system environment and persists discovered clients
-/// and unlocked account metadata into `Store`.
+/// 扫描当前本机环境并将发现的客户端及已解锁账号元数据持久化到 `Store`。
 pub fn scan_with_store(store: &Store, vault: &PasscodeVault) -> AppResult<Vec<ClientWithAccounts>> {
     let roots = store.list_scan_roots()?;
     let stored = store.list_clients()?;
@@ -733,7 +729,7 @@ mod tests {
         working_dir: &Path,
         args: &str,
     ) {
-        let mut flags: u32 = 0x0000_0080 | 0x0000_0002 | 0x0000_0010 | 0x0000_0020; // IS_UNICODE | HAS_LINK_INFO | HAS_WORKING_DIR | HAS_ARGUMENTS
+        let mut flags: u32 = 0x0000_0080 | 0x0000_0002 | 0x0000_0010 | 0x0000_0020; // 快捷方式标志位：Unicode + LinkInfo + 工作目录 + 命令行参数
         if args.is_empty() {
             flags &= !0x0000_0020;
         }
@@ -776,9 +772,9 @@ mod tests {
         out.extend_from_slice(&suffix_uni_off.to_le_bytes());
         out.extend_from_slice(&vol_table);
         out.extend_from_slice(&ansi_bytes);
-        out.push(0); // empty suffix ansi
+        out.push(0); // 空 ANSI 路径后缀
         out.extend_from_slice(&utf16_bytes);
-        out.extend_from_slice(&0u16.to_le_bytes()); // empty suffix utf16
+        out.extend_from_slice(&0u16.to_le_bytes()); // 空 UTF-16 路径后缀
 
         let wd_str = working_dir.to_string_lossy().into_owned();
         let wd_units: Vec<u16> = wd_str.encode_utf16().collect();
@@ -879,18 +875,18 @@ mod tests {
         touch_key_datas(&default_tdata);
 
         let scan_root = root.path().join("ScanRoot");
-        // Depth 3: ScanRoot / Group / ClientA / tdata -> MUST be found
+        // 第 3 层深度：ScanRoot / Group / ClientA / tdata -> 必须被发现
         let depth3_client = scan_root.join("Group").join("ClientA");
         let depth3_tdata = depth3_client.join("tdata");
         touch_key_datas(&depth3_tdata);
         let depth3_exe = depth3_client.join("CustomClient.exe");
         fs::write(&depth3_exe, b"").expect("write exe");
 
-        // Depth 4: ScanRoot / A / B / C / tdata -> MUST be skipped
+        // 第 4 层深度：ScanRoot / A / B / C / tdata -> 超出深度上限，必须跳过
         let depth4_tdata = scan_root.join("A").join("B").join("C").join("tdata");
         touch_key_datas(&depth4_tdata);
 
-        // Shortcut pointing to depth3_client via -workdir AND overlapping with scan_root
+        // 指向 depth3_client 且与 scan_root 重叠的 -workdir 快捷方式
         let shortcut_dir = root.path().join("Shortcuts");
         fs::create_dir_all(&shortcut_dir).expect("shortcut dir");
         write_synthetic_unicode_lnk(
@@ -900,7 +896,7 @@ mod tests {
             &format!(r#"-workdir "{}""#, depth3_client.display()),
         );
 
-        // Process also running on depth3_tdata -> tests 3-source deduplication
+        // 同时存在挂载 depth3_tdata 的运行进程 -> 验证三来源自动去重
         let proc = DiscoveryProcessInfo {
             pid: 9001,
             name: "CustomClient.exe".into(),
@@ -923,7 +919,7 @@ mod tests {
         let vault = PasscodeVault::new();
         let clients = scan_clients(&config, &vault, &[]).expect("scan clients");
 
-        // Only default_tdata and depth3_tdata should be present (depth4 skipped, depth3 deduped).
+        // 结果应仅保留 default_tdata 与 depth3_tdata（跳过第 4 层并对第 3 层三源去重）。
         assert_eq!(clients.len(), 2);
         let depth3_key = canonical_tdata_key(&depth3_tdata);
         let found_depth3 = clients
@@ -947,7 +943,7 @@ mod tests {
         touch_key_datas(&tdata);
 
         let junction = sub.join("LoopBack");
-        // Create NTFS directory junction `sub\LoopBack -> root`; ignore failure on restricted FS.
+        // 创建指向父目录的 NTFS 目录联接 `sub\LoopBack -> root`；受限文件系统下忽略创建失败。
         let status = std::process::Command::new("cmd")
             .args([
                 "/C",
@@ -1026,7 +1022,7 @@ mod tests {
         assert!(!locked_client.passcode_unlocked);
         assert!(locked_client.accounts.is_empty());
 
-        // Unlock via PasscodeVault and re-scan against stored records.
+        // 通过 PasscodeVault 解锁后重新扫描，并与数据库既有记录合并。
         vault.set_passcode(&locked_client.id, "vault-pass-99");
         let stored = store.list_clients().expect("list stored");
         let second_scan = scan_clients(&config, &vault, &stored).expect("second scan");
@@ -1073,7 +1069,7 @@ mod tests {
         let temp = TempDir::new().expect("temp dir");
         let root = temp.path().join("Root");
         let sub_a = root.join("A");
-        // Depth 4 from `root` (exceeds MAX_SCAN_DEPTH=3), but depth 3 from `root/A`!
+        // 相对 `root` 为第 4 层（超过 MAX_SCAN_DEPTH=3），但相对 `root/A` 为第 3 层！
         let target_tdata = sub_a.join("B2").join("C").join("tdata");
         touch_key_datas(&target_tdata);
 

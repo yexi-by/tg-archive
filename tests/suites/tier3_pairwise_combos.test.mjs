@@ -363,18 +363,18 @@ if (process.env.TG_ARCHIVE_E2E_LIST_ONLY !== '1') {
         const betaCard = session.page.locator('aside div.rounded-xl').filter({ hasText: '桌面客户端 Beta' }).first();
         await betaCard.waitFor({ state: 'visible', timeout: 3000 });
 
-        // 1. Clicking Sync on locked client opens PasscodeModal automatically via passcode_required
+        // 1. 点击已锁定客户端的“同步”按钮时，收到 passcode_required 后自动弹出密码解锁框
         await betaCard.locator('button:has-text("同步")').first().click();
         const modal = session.page.locator('[role="dialog"][aria-label="解锁本地密码"]');
         await modal.waitFor({ state: 'visible', timeout: 3000 });
 
-        // 2. Wrong passcode shows invalid_passcode alert without closing modal
+        // 2. 输入错误密码显示 invalid_passcode 提示且不关闭弹窗
         const pwdInput = modal.locator('input[type="password"]');
         await pwdInput.fill('bad');
         await modal.locator('button[type="submit"]').click();
         await modal.locator('[role="alert"]').waitFor({ state: 'visible', timeout: 3000 });
 
-        // 3. Valid passcode unlocks, closes modal, and retries pending sync
+        // 3. 输入正确密码后完成解锁、关闭弹窗并自动重放挂起的同步请求
         await pwdInput.fill('secret-pass');
         await modal.locator('button[type="submit"]').click();
         await modal.waitFor({ state: 'hidden', timeout: 3000 });
@@ -385,11 +385,11 @@ if (process.env.TG_ARCHIVE_E2E_LIST_ONLY !== '1') {
           return unlockIdx !== -1 && calls.slice(unlockIdx + 1).includes('sync_active_dialogs');
         }, { timeout: 3000 });
 
-        // 4. Explicit lock button calls lock_client_passcode and restores locked state
+        // 4. 点击“锁定”按钮调用 lock_client_passcode 并恢复锁定状态
         await betaCard.locator('button[aria-label="锁定"]').click();
         await betaCard.locator('button[aria-label="解锁"]').waitFor({ state: 'visible', timeout: 3000 });
 
-        // 5. Subsequent sync after lock fails with passcode_required and reopens PasscodeModal
+        // 5. 重新锁定后再次同步应返回 passcode_required 并重新弹出密码框
         await betaCard.locator('button:has-text("同步")').first().click();
         await modal.waitFor({ state: 'visible', timeout: 3000 });
 
@@ -846,7 +846,7 @@ if (process.env.TG_ARCHIVE_E2E_LIST_ONLY !== '1') {
       assert(cardText.includes('工作站客户端 Alpha'), 'Reloaded Sidebar must render updated display_name');
       assert(cardText.includes('自定义代理'), 'Reloaded Sidebar must render custom proxy label');
 
-      // Re-open ClientSettingsModal after reload to verify all persisted settings survived
+      // 刷新页面后重新打开客户端设置弹窗，确认持久化配置完整保留
       await reloadedCard.locator('button[aria-label="设置"]').click();
       await modal.waitFor({ state: 'visible', timeout: 2500 });
       assert.equal(await modal.locator('#client-display-name').inputValue(), '工作站客户端 Alpha');

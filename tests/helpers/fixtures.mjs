@@ -70,8 +70,7 @@ export const NEUTRAL_FOLDERS = Object.freeze([
   'Updates',
 ]);
 
-// SHA-256 digests of forbidden R5 industry/workflow terms (encoded as hashes so
-// the test harness itself never stores literal forbidden terms).
+// 需规避的 R5 敏感业务词 SHA-256 摘要（以哈希形式存放，确保测试代码本身不出现原词）。
 const FORBIDDEN_TERM_HASHES = new Set([
   'dd1356f0cd25048c49129841cdc443145b20c186a0120f3b945311990cb6b6d2',
   '829ec4e688f3a181d50adea74ba091cd5b614aeaf3371b89790b842dc9ab8235',
@@ -132,7 +131,7 @@ export function assertR5Neutral(text, label = 'content') {
     throw new Error(`assertR5Neutral(${label}): expected string`);
   }
 
-  // 1. Check ASCII tokens (compound underscore, hyphenated, camelCase, space-separated) via SHA-256 digests
+  // 1. 通过 SHA-256 摘要校验 ASCII 词元（含下划线、连字符、驼峰及空格拼接形式）
   const splitCamelAndDelim = (raw) =>
     raw
       .replace(/([a-z0-9])([A-Z])/g, '$1\0$2')
@@ -173,7 +172,7 @@ export function assertR5Neutral(text, label = 'content') {
     }
   }
 
-  // 2. Check CJK n-grams (lengths 2..6) inside contiguous CJK runs
+  // 2. 对连续中日韩字符片段执行 2..6 长度滑窗校验
   const cjkRuns = text.match(/[\u4e00-\u9fff]{2,}/g) || [];
   for (const run of cjkRuns) {
     const maxLen = Math.min(6, run.length);
@@ -187,7 +186,7 @@ export function assertR5Neutral(text, label = 'content') {
     }
   }
 
-  // 3. Check personal local path leaks
+  // 3. 校验是否存在个人本机路径泄露
   PERSONAL_PATH_RE.lastIndex = 0;
   const pathMatch = PERSONAL_PATH_RE.exec(text);
   if (pathMatch) {
@@ -196,7 +195,7 @@ export function assertR5Neutral(text, label = 'content') {
     );
   }
 
-  // 4. Check raw 256-byte (512-hex) auth key leaks
+  // 4. 校验是否存在 256 字节（512 位十六进制）原始认证密钥泄露
   if (RAW_AUTH_KEY_HEX_RE.test(text)) {
     throw new Error(`R5 violation in ${label}: 256-byte hex auth key pattern detected`);
   }
@@ -570,7 +569,7 @@ export function cleanupArtifactsIfEmpty() {
       fs.rmdirSync(ARTIFACTS_DIR);
     }
   } catch {
-    // Best-effort cleanup
+    // 尽力清理临时目录
   }
 }
 
@@ -584,7 +583,7 @@ function registerExitCleanup() {
       try {
         fs.rmSync(dir, { recursive: true, force: true });
       } catch {
-        // Best-effort cleanup
+        // 尽力清理临时目录
       }
     }
     cleanupArtifactsIfEmpty();

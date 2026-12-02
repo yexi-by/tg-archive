@@ -30,8 +30,7 @@ struct ActiveTaskEntry {
     cancel: CancellationToken,
 }
 
-/// RAII guard that clears the active task slot when dropped, provided the slot
-/// still holds the matching `task_id`.
+/// RAII 守卫：在释放时清理当前活跃任务槽位（仅当槽位中的 `task_id` 匹配时清理）。
 pub struct ActiveTaskGuard {
     task_id: u64,
     slot: Arc<Mutex<Option<ActiveTaskEntry>>>,
@@ -52,8 +51,8 @@ impl Drop for ActiveTaskGuard {
     }
 }
 
-/// Shared Tauri application state holding the SQLite store, in-memory passcode
-/// vault, process guard, and single active sync/export task coordinator.
+/// 跨 IPC 共享的 Tauri 应用状态：托管 SQLite 存储、内存密码保险库、
+/// 进程守护器以及单并发同步/导出任务协调器。
 pub struct AppState {
     pub store: Arc<Store>,
     pub passcode_vault: Arc<PasscodeVault>,
@@ -79,8 +78,7 @@ impl AppState {
         }
     }
 
-    /// Attempts to register a new active task. Fails if another sync or export
-    /// task is currently running.
+    /// 尝试登记一个新的活跃任务；若已有其他同步或导出任务在运行，则返回错误。
     pub fn try_begin_task(
         &self,
         kind: ActiveTaskKind,
@@ -113,7 +111,7 @@ impl AppState {
         ))
     }
 
-    /// Cancels the currently active sync/export task, if any. Idempotent.
+    /// 取消当前正在运行的同步或导出任务（若无活跃任务则安全返回 false，幂等）。
     pub fn cancel_active_task(&self) -> bool {
         let guard = self
             .active_task
@@ -160,7 +158,7 @@ mod tests {
 
         assert!(state.cancel_active_task());
         assert!(token1.is_cancelled());
-        // Calling cancel again while task is unwinding remains safe and idempotent.
+        // 任务收尾期间重复调用取消依然安全且幂等
         assert!(state.cancel_active_task());
 
         drop(guard1);

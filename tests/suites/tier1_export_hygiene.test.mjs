@@ -30,35 +30,35 @@ import {
 import { readRustModuleSource, stripRustComments, stripRustCommentsAndTests } from '../helpers/rust_lexer.mjs';
 
 export const SUITE_CASES = Object.freeze([
-  // F9: Batch Export (Takeout + GetHistory + Watermarks)
+  // F9：批量导出（Takeout + GetHistory 降级 + 增量水位线）
   { id: 'T1-F9-01', tier: 1, feature: 'F9', description: 'start_export_task IPC & exporter group targets by client_id under ClientSessionLease' },
   { id: 'T1-F9-02', tier: 1, feature: 'F9', description: 'exporter uses InitTakeoutSession + InvokeWithTakeout + FinishTakeoutSession and passes cargo test exporter' },
   { id: 'T1-F9-03', tier: 1, feature: 'F9', description: 'exporter falls back to GetHistory when Takeout is unavailable and passes cargo test exporter' },
   { id: 'T1-F9-04', tier: 1, feature: 'F9', description: 'exporter enforces incremental watermarks (get_watermark/upsert_watermark) and date cutoffs' },
   { id: 'T1-F9-05', tier: 1, feature: 'F9', description: 'exporter resolves speakers (users/chats) and reply context snippets and passes cargo test exporter' },
 
-  // F10: Generic Media Filtering, Size Limits & Downloads
+  // F10：通用媒体过滤、体积上限与并发下载
   { id: 'T1-F10-01', tier: 1, feature: 'F10', description: 'exporter handles all 5 MediaPolicy variants and aligns with MediaPolicy contract' },
   { id: 'T1-F10-02', tier: 1, feature: 'F10', description: 'exporter enforces max_file_size_mb byte cutoff prior to downloading media' },
   { id: 'T1-F10-03', tier: 1, feature: 'F10', description: 'exporter uses bounded concurrency for media downloads and passes cargo test exporter' },
   { id: 'T1-F10-04', tier: 1, feature: 'F10', description: 'exporter skips existing media files without re-downloading' },
   { id: 'T1-F10-05', tier: 1, feature: 'F10', description: 'exporter emits ExportProgressEvent with exported_media counts aligned with src/types/ipc.ts' },
 
-  // F11: Instant Cancellation & <3s Client Relaunch
+  // F11：即时取消与 3 秒内自动恢复原客户端
   { id: 'T1-F11-01', tier: 1, feature: 'F11', description: 'state.rs holds CancellationToken and commands.rs exposes cancel_active_task' },
   { id: 'T1-F11-02', tier: 1, feature: 'F11', description: 'exporter checks CancellationToken in both RPC message loop and media download tasks' },
   { id: 'T1-F11-03', tier: 1, feature: 'F11', description: 'exporter wraps client quit() in bounded tokio::time::timeout' },
   { id: 'T1-F11-04', tier: 1, feature: 'F11', description: 'cancellation emits Cancelling, persists cancelled ExportRunSummary, and exposes get_export_history' },
   { id: 'T1-F11-05', tier: 1, feature: 'F11', description: 'cancellation drops ClientSessionLease, emits ClientRestored, and relaunches within < 3 seconds' },
 
-  // F12: AI-Agent Structured Bundle & Path Sanitization
+  // F12：结构化归档包与 Windows 路径清洗
   { id: 'T1-F12-01', tier: 1, feature: 'F12', description: 'formatter/agent_bundle.rs emits schema-valid R5-neutral summary.json' },
   { id: 'T1-F12-02', tier: 1, feature: 'F12', description: 'formatter/agent_bundle.rs emits <account>_<uid>/<chat>_<pid>/manifest.json' },
   { id: 'T1-F12-03', tier: 1, feature: 'F12', description: 'formatter/agent_bundle.rs formats chat.md with timezone_offset_minutes & R5-neutral templates' },
   { id: 'T1-F12-04', tier: 1, feature: 'F12', description: 'formatter/agent_bundle.rs writes line-delimited messages.jsonl with speaker/reply/media fields' },
   { id: 'T1-F12-05', tier: 1, feature: 'F12', description: 'formatter/agent_bundle.rs sanitizes media/ & chat directory paths for Windows safety' },
 
-  // F14: E2E Pass, Live Read-Only Test, Cleanup & Hygiene
+  // F14：端到端验收、只读安全门禁与脱敏卫生检查
   { id: 'T1-F14-01', tier: 1, feature: 'F14', description: 'zero hardcoded auth keys/secrets/passcodes in repo and sanitize_error_message redacts credentials' },
   { id: 'T1-F14-02', tier: 1, feature: 'F14', description: 'all non-binary tracked files pass assertR5Neutral de-identification check' },
   { id: 'T1-F14-03', tier: 1, feature: 'F14', description: 'git log --all -p passes assertR5Neutral across commit messages and patches' },
@@ -165,7 +165,7 @@ function walkSubdirFiles(relDir) {
 }
 
 if (process.env.TG_ARCHIVE_E2E_LIST_ONLY !== '1') {
-  // ---------------- F9: Batch Export (Takeout + GetHistory + Watermarks) ----------------
+  // ---------------- F9：批量导出（Takeout + GetHistory 降级 + 增量水位线） ----------------
   test('T1-F9-01 [F9] start_export_task IPC & exporter group targets by client_id under ClientSessionLease', () => {
     const probe = runExportProbe('e2e_f9_export_task_request_and_progress_events_contract');
     assert.equal(probe.totalPassed, 1);
@@ -267,7 +267,7 @@ if (process.env.TG_ARCHIVE_E2E_LIST_ONLY !== '1') {
     assert(res.totalPassed >= 1);
   });
 
-  // ---------------- F10: Generic Media Filtering, Size Limits & Downloads ----------------
+  // ---------------- F10：通用媒体过滤、体积上限与并发下载 ----------------
   test('T1-F10-01 [F10] exporter implements all 5 MediaPolicy variants', () => {
     const probe = runExportProbe('e2e_f10_media_policy_and_run_summary_contract');
     assert.equal(probe.totalPassed, 1);
@@ -337,7 +337,7 @@ if (process.env.TG_ARCHIVE_E2E_LIST_ONLY !== '1') {
     assert.match(ipcTs, /documents_and_images/);
   });
 
-  // ---------------- F11: Instant Cancellation & <3s Client Relaunch ----------------
+  // ---------------- F11：即时取消与 3 秒内自动恢复原客户端 ----------------
   test('T1-F11-01 [F11] state.rs holds CancellationToken and commands.rs exposes cancel_active_task', () => {
     const cargo = readProductFile('src-tauri/Cargo.toml');
     assert.match(cargo, /tokio-util\s*=.*rt/);
@@ -411,7 +411,7 @@ if (process.env.TG_ARCHIVE_E2E_LIST_ONLY !== '1') {
     const cancelProbe = runExportProbe('e2e_f11_process_guard_cancel_during_drain_relaunches_under_3s');
     assert.equal(cancelProbe.totalPassed, 1);
 
-    // Measure controlled abort + relaunch latency SLA (< 3000 ms)
+    // 实测受控中断与自动重启端到端耗时（要求 < 3000 ms）
     const procA = await spawnDummyProcess({ args: ['-workdir', 'cancel_sla_probe'] });
     let procB = null;
     try {
@@ -430,7 +430,7 @@ if (process.env.TG_ARCHIVE_E2E_LIST_ONLY !== '1') {
     }
   });
 
-  // ---------------- F12: AI-Agent Structured Bundle & Path Sanitization ----------------
+  // ---------------- F12：结构化归档包与 Windows 路径清洗 ----------------
   test('T1-F12-01 [F12] formatter/agent_bundle.rs emits schema-valid R5-neutral summary.json', async () => {
     const probe = runExportProbe('e2e_f12_export_run_summary_serialization_and_timezone_contract');
     assert.equal(probe.totalPassed, 1);
@@ -562,7 +562,7 @@ if (process.env.TG_ARCHIVE_E2E_LIST_ONLY !== '1') {
     });
   });
 
-  // ---------------- F14: E2E Pass, Live Read-Only Test, Cleanup & Hygiene ----------------
+  // ---------------- F14：端到端验收、只读安全门禁与脱敏卫生检查 ----------------
   test('T1-F14-01 [F14] zero hardcoded auth keys/secrets/passcodes in repo and sanitize_error_message works', () => {
     const probe = runExportProbe('e2e_f14_error_sanitization_and_db_no_secret_leak');
     assert.equal(probe.totalPassed, 1);

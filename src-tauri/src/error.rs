@@ -4,49 +4,49 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
-    #[error("I/O error: {0}")]
+    #[error("文件读写失败: {0}")]
     Io(#[from] std::io::Error),
 
-    #[error("database error: {0}")]
+    #[error("数据库操作失败: {0}")]
     Database(#[from] rusqlite::Error),
 
-    #[error("JSON serialization error: {0}")]
+    #[error("JSON 序列化失败: {0}")]
     Json(#[from] serde_json::Error),
 
-    #[error("invalid input: {0}")]
+    #[error("输入参数无效: {0}")]
     InvalidInput(String),
 
-    #[error("resource not found: {0}")]
+    #[error("未找到目标资源: {0}")]
     NotFound(String),
 
-    #[error("local passcode required for client {client_id}")]
+    #[error("客户端 {client_id} 需要输入本地密码")]
     PasscodeRequired { client_id: String },
 
-    #[error("invalid local passcode for client {client_id}")]
+    #[error("客户端 {client_id} 的本地密码不正确")]
     InvalidPasscode { client_id: String },
 
-    #[error("tdata key file not found at {0}")]
+    #[error("未在 {0} 找到 tdata 密钥索引文件")]
     KeyFileNotFound(String),
 
-    #[error("no logged-in accounts found for client {0}")]
+    #[error("客户端 {0} 未检测到已登录账号")]
     NoAccounts(String),
 
-    #[error("running client confirmation required for {client_id} (pids: {pids:?})")]
+    #[error("客户端 {client_id} 正在运行，需要确认关闭（PID: {pids:?}）")]
     ClientRunningConfirmationRequired { client_id: String, pids: Vec<u32> },
 
-    #[error("process guard error: {0}")]
+    #[error("进程守护异常: {0}")]
     ProcessGuard(String),
 
-    #[error("proxy configuration error: {0}")]
+    #[error("代理配置错误: {0}")]
     ProxyConfig(String),
 
-    #[error("telegram protocol error: {0}")]
+    #[error("Telegram 协议通信错误: {0}")]
     Telegram(String),
 
-    #[error("operation cancelled")]
+    #[error("操作已取消")]
     Cancelled,
 
-    #[error("internal error: {0}")]
+    #[error("内部错误: {0}")]
     Internal(String),
 }
 
@@ -166,8 +166,7 @@ impl From<AppError> for UiError {
     }
 }
 
-/// Redacts embedded credentials (`scheme://user:pass@host`) from error strings
-/// before returning diagnostics across IPC or writing logs.
+/// 在通过 IPC 返回错误详情或写入日志前，自动脱敏错误字符串中的内嵌凭据（`scheme://user:pass@host`）。
 pub fn sanitize_error_message(raw: &str) -> String {
     let mut result = String::with_capacity(raw.len());
     let mut cursor = 0;
@@ -515,9 +514,8 @@ fn is_eligible_candidate(token: &str, at_idx: usize, host: &str, has_port: bool)
             if rest_before.contains('?') {
                 has_port
             } else {
-                // Tradeoff: `<single_label>:<digits>/<path>@<domain>` (e.g. `intranet:8080/v1/user@domain.com`)
-                // shares syntax with portless credential hosts whose slash-password ends before an explicit domain.
-                // Restrict the portless `prefix_p` fallback to numeric or nested-`://` slash segments.
+                // 权衡：`<单段主机>:<数字>/<路径>@<域名>`（如 `intranet:8080/v1/user@domain.com`）
+                // 与含斜杠密码的无端口凭据主机存在语法歧义，因此将无端口 `prefix_p` 回退限制在纯数字或嵌套 `://` 片段。
                 let has_non_alpha_segment = rest_before.len() > 1
                     && (rest_before[1..].bytes().all(|b| b.is_ascii_digit())
                         || rest_before.contains("://"));
@@ -954,7 +952,7 @@ mod tests {
     #[test]
     fn redacts_exhaustive_85_matrix_cases() {
         let cases = [
-            // Iter 1 Basic (1-3)
+            // 第一轮：基础场景（1-3）
             (
                 "failed via socks5://alice:secret123@127.0.0.1:1080 and http://bob:pw@proxy.local:8080/connect",
                 "failed via socks5://***@127.0.0.1:1080 and http://***@proxy.local:8080/connect",
@@ -967,7 +965,7 @@ mod tests {
                 "direct endpoint https://example.org:443/path",
                 "direct endpoint https://example.org:443/path",
             ),
-            // Challenge 1 (Sub-delims, 4-11)
+            // 边界用例 1（子分隔符，4-11）
             (
                 "socks5://alice:supersecret@127.0.0.1:10808",
                 "socks5://***@127.0.0.1:10808",
@@ -1000,7 +998,7 @@ mod tests {
                 r#"http://alice:p"w@proxy.example.com:8080"#,
                 "http://***@proxy.example.com:8080",
             ),
-            // Iter 2-3 Wrappers & CJK (12-26)
+            // 第二至三轮：外层包装符号与中日韩字符（12-26）
             (
                 "proxy error (http://alice:pw@127.0.0.1:10808): connection refused",
                 "proxy error (http://***@127.0.0.1:10808): connection refused",
@@ -1061,7 +1059,7 @@ mod tests {
                 "http://alice:p@ss,w@127.0.0.1:10808",
                 "http://***@127.0.0.1:10808",
             ),
-            // Iter 3 :// & Multi-URL (27-37)
+            // 第三轮：:// 与多 URL 拼接（27-37）
             (
                 "http://alice:a://b@127.0.0.1:8080",
                 "http://***@127.0.0.1:8080",
@@ -1106,7 +1104,7 @@ mod tests {
                 "https://alice:p/w@proxy.example.com:8443/search?email=user@domain.com",
                 "https://***@proxy.example.com:8443/search?email=user@domain.com",
             ),
-            // Challenges A-C (38-43)
+            // 边界用例 A-C（38-43）
             (
                 "http://alice:1234!pw/56@127.0.0.1:10808",
                 "http://***@127.0.0.1:10808",
@@ -1131,7 +1129,7 @@ mod tests {
                 "http://alice:p@ss/w@127.0.0.1:10808",
                 "http://***@127.0.0.1:10808",
             ),
-            // Challenge D (44-49)
+            // 边界用例 D（44-49）
             (
                 "socks5://u:p/w@[fe80::1%eth0]:10808",
                 "socks5://***@[fe80::1%eth0]:10808",
@@ -1156,7 +1154,7 @@ mod tests {
                 "proxy http://alice:pw@[::1]:10808:timeout",
                 "proxy http://***@[::1]:10808:timeout",
             ),
-            // Reviewer Challenge 1 & Multi-URL (50-57)
+            // 复核用例 1 与多 URL 边界（50-57）
             (
                 "http://intranet:8080/path,https://alice:pw@127.0.0.1:10808",
                 "http://intranet:8080/path,https://***@127.0.0.1:10808",
@@ -1189,7 +1187,7 @@ mod tests {
                 "连接http://intranet:8080/path，请访问https://bob:pw@10.0.0.2:8080",
                 "连接http://intranet:8080/path，请访问https://***@10.0.0.2:8080",
             ),
-            // CJK & New Boundary Edge Cases (58-75)
+            // 中日韩字符与新增边界用例（58-75）
             (
                 "http://alice:1234:56/78@127.0.0.1:10808",
                 "http://***@127.0.0.1:10808",
@@ -1262,7 +1260,7 @@ mod tests {
                 "http://intranet/path,https://alice:pw@127.0.0.1:10808",
                 "http://intranet/path,https://***@127.0.0.1:10808",
             ),
-            // Non-Credential False Positives (76-85)
+            // 非凭据误判防护用例（76-85）
             (
                 "https://example.com/search?email=user@domain.com",
                 "https://example.com/search?email=user@domain.com",
@@ -1303,7 +1301,7 @@ mod tests {
                 "https://example.com/path/to/resource",
                 "https://example.com/path/to/resource",
             ),
-            // Additional Explorer 1 & Challenger coverage
+            // 补充多场景边界覆盖
             (
                 "http://alice:p@ss/w@proxy.example.com",
                 "http://***@proxy.example.com",
@@ -1372,7 +1370,7 @@ mod tests {
     #[test]
     fn resolves_r4_multi_url_scoring_eligibility_and_scheme_split_challenges() {
         let cases = [
-            // Challenge 1: Multi-URL boundaries (!, ):, :non-ascii-word + sep)
+            // 边界 1：多 URL 分隔符（!、):、:非 ASCII 词 + 分隔符）
             (
                 "http://alice:pw@127.0.0.1:10808!https://bob:secret@10.0.0.1:8080",
                 "http://***@127.0.0.1:10808!https://***@10.0.0.1:8080",
@@ -1393,7 +1391,7 @@ mod tests {
                 "http://alice:pw@127.0.0.1:10808:超时，代理2：https://bob:secret@10.0.0.1:8080",
                 "http://***@127.0.0.1:10808:超时，代理2：https://***@10.0.0.1:8080",
             ),
-            // Challenge 2: strong_authority ranks above no_query_eq
+            // 边界 2：强权威段优先级高于无等号查询段
             (
                 "http://alice:p@ss?w=1@127.0.0.1:10808",
                 "http://***@127.0.0.1:10808",
@@ -1406,7 +1404,7 @@ mod tests {
                 "https://alice:p/w@proxy.example.com:8443/search?email=user@127.0.0.1:8080",
                 "https://***@proxy.example.com:8443/search?email=user@127.0.0.1:8080",
             ),
-            // Challenge 3: ?= with port.is_some(), and non-credential intranet:port/alpha@domain
+            // 边界 3：带端口时的 ?=，以及非凭据 intranet:port/alpha@domain
             (
                 "http://alice/pw?k=1@127.0.0.1:10808",
                 "http://***@127.0.0.1:10808",
@@ -1419,7 +1417,7 @@ mod tests {
                 "https://intranet:8080/user@domain.com",
                 "https://intranet:8080/user@domain.com",
             ),
-            // Challenge 4: Do not over-split inside userinfo containing ://
+            // 边界 4：禁止在包含 :// 的用户信息段内部过度切分
             (
                 "http://alice:1234,pw,a://b@127.0.0.1:10808",
                 "http://***@127.0.0.1:10808",
@@ -1440,7 +1438,7 @@ mod tests {
                 "http://alice:1234/a?b=c://d@127.0.0.1:10808",
                 "http://***@127.0.0.1:10808",
             ),
-            // Challenge 5: Uncommon trailing authority boundaries
+            // 边界 5：非常见权威段尾部分隔符
             (
                 "http://alice:pw@127.0.0.1:10808(backup)",
                 "http://***@127.0.0.1:10808(backup)",
@@ -1533,7 +1531,7 @@ mod tests {
     #[test]
     fn resolves_m1_challenger_r5_multi_url_intranet_and_userinfo_scheme_edge_cases() {
         let cases = [
-            // 1. Multi-URL separators & '-' / '.' scheme boundaries
+            // 1. 多 URL 分隔符与 '-' / '.' 协议头边界
             (
                 "http://alice:pw@127.0.0.1:10808-https://bob:secret@10.0.0.1:8080",
                 "http://***@127.0.0.1:10808-https://***@10.0.0.1:8080",
@@ -1562,7 +1560,7 @@ mod tests {
                 "http://alice:pw@127.0.0.1:10808:timeout:https://bob:secret@10.0.0.1:8080",
                 "http://***@127.0.0.1:10808:timeout:https://***@10.0.0.1:8080",
             ),
-            // 2. Intranet :port REST/email-in-path false positives
+            // 2. 内网 :port 路径中 REST/邮箱防误判
             (
                 "https://intranet:8080/v1/user@domain.com",
                 "https://intranet:8080/v1/user@domain.com",
@@ -1587,7 +1585,7 @@ mod tests {
                 "http://alice:1234/a://b@proxy.example.com",
                 "http://***@proxy.example.com",
             ),
-            // 3. Userinfo '://' over-split suppression
+            // 3. 抑制用户信息段中 '://' 过度切分
             (
                 "http://alice:1234/a?b=xy://d@127.0.0.1:10808",
                 "http://***@127.0.0.1:10808",
@@ -1618,7 +1616,7 @@ mod tests {
     #[test]
     fn redacts_multi_url_across_colon_slash_v1_dash_and_v1_colon_boundaries() {
         let cases = [
-            // ':' boundary
+            // ':' 分隔边界
             (
                 "http://u1:SECRET_ONE@127.0.0.1:10808:https://u2:SECRET_TWO@127.0.0.1:10808",
                 "http://***@127.0.0.1:10808:https://***@127.0.0.1:10808",
@@ -1631,7 +1629,7 @@ mod tests {
                 "http://intranet:8080:https://u2:SECRET_TWO@127.0.0.1:10808",
                 "http://intranet:8080:https://***@127.0.0.1:10808",
             ),
-            // '/' boundary
+            // '/' 分隔边界
             (
                 "http://u1:SECRET_ONE@127.0.0.1:10808/https://u2:SECRET_TWO@127.0.0.1:10808",
                 "http://***@127.0.0.1:10808/https://***@127.0.0.1:10808",
@@ -1644,7 +1642,7 @@ mod tests {
                 "http://intranet:8080/https://u2:SECRET_TWO@127.0.0.1:10808",
                 "http://intranet:8080/https://***@127.0.0.1:10808",
             ),
-            // '/v1-' boundary
+            // '/v1-' 分隔边界
             (
                 "http://u1:SECRET_ONE@127.0.0.1:10808/v1-https://u2:SECRET_TWO@127.0.0.1:10808",
                 "http://***@127.0.0.1:10808/v1-https://***@127.0.0.1:10808",
@@ -1657,7 +1655,7 @@ mod tests {
                 "http://intranet:8080/v1-https://u2:SECRET_TWO@127.0.0.1:10808",
                 "http://intranet:8080/v1-https://***@127.0.0.1:10808",
             ),
-            // '/v1:' boundary
+            // '/v1:' 分隔边界
             (
                 "http://u1:SECRET_ONE@127.0.0.1:10808/v1:https://u2:SECRET_TWO@127.0.0.1:10808",
                 "http://***@127.0.0.1:10808/v1:https://***@127.0.0.1:10808",
@@ -1670,7 +1668,7 @@ mod tests {
                 "http://intranet:8080/v1:https://u2:SECRET_TWO@127.0.0.1:10808",
                 "http://intranet:8080/v1:https://***@127.0.0.1:10808",
             ),
-            // '-' boundary on single-label intranet:port
+            // 单段内网主机 intranet:port 的 '-' 边界
             (
                 "http://intranet:8080-https://u2:SECRET_TWO@127.0.0.1:10808",
                 "http://intranet:8080-https://***@127.0.0.1:10808",
@@ -1688,7 +1686,7 @@ mod tests {
     #[test]
     fn redacts_multi_url_across_ampersand_and_plus_boundaries() {
         let cases = [
-            // '&' boundaries across explicit hosts, single-label intranet:port, and queries
+            // 显式主机、单段内网主机与查询参数中的 '&' 边界
             (
                 "http://u1:SECRET_ONE@127.0.0.1:10808&https://u2:SECRET_TWO@127.0.0.1:10808",
                 "http://***@127.0.0.1:10808&https://***@127.0.0.1:10808",
@@ -1725,7 +1723,7 @@ mod tests {
                 "http://alice:pw@127.0.0.1:8080/a?x=1&y=2",
                 "http://***@127.0.0.1:8080/a?x=1&y=2",
             ),
-            // '+' boundaries across explicit hosts and single-label intranet:port
+            // 显式主机与单段内网主机中的 '+' 边界
             (
                 "http://u1:SECRET_ONE@127.0.0.1:10808+https://u2:SECRET_TWO@127.0.0.1:10808",
                 "http://***@127.0.0.1:10808+https://***@127.0.0.1:10808",
@@ -1754,7 +1752,7 @@ mod tests {
                 "http://u1:SECRET_ONE@proxy.example.com+https://u2:SECRET_TWO@127.0.0.1:10808",
                 "http://***@proxy.example.com+https://***@127.0.0.1:10808",
             ),
-            // Preserve query scheme suppression with '+' separator
+            // 保留 '+' 分隔场景下查询参数中的协议头抑制
             (
                 "http://alice:1234/a?b=c+xy://d@127.0.0.1:10808",
                 "http://***@127.0.0.1:10808",
@@ -1824,7 +1822,7 @@ mod tests {
         }
         assert_eq!(total_cases, 1344);
 
-        // Bracketed IPv6 with trailing '-' before second URL
+        // 带方括号的 IPv6 地址在第二个 URL 前紧跟 '-'
         let ipv6_dash = "http://u1:SECRET_ONE@[::1]-https://u2:SECRET_TWO@127.0.0.1:10808";
         let out_v6 = sanitize_error_message(ipv6_dash);
         assert_eq!(
@@ -1832,7 +1830,7 @@ mod tests {
             "http://***@[::1]-https://***@127.0.0.1:10808"
         );
 
-        // Non-credential & single-label host protections preserved
+        // 保留非凭据与单段主机保护规则
         assert_eq!(
             sanitize_error_message("https://intranet:8080/v1/user@domain.com"),
             "https://intranet:8080/v1/user@domain.com"

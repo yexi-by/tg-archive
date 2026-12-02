@@ -208,8 +208,8 @@ function pruneAccountReferences(
     }
   }
 
-  // Only prune if we actually have discovered accounts or clients are completely gone;
-  // locked clients may temporarily have an empty accounts list until unlocked.
+  // 仅在检测到账号或客户端已完全移除时才裁剪筛选条件；
+  // 处于本地密码锁定状态的客户端在解锁前账号列表可能暂时为空。
   const hasLockedClients = clients.some((c) => c.passcode_locked && !c.passcode_unlocked);
   if (hasLockedClients && validAccounts.size === 0) {
     return { selectedAccountIds, selectedTargets };

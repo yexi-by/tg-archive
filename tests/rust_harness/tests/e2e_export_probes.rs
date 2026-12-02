@@ -122,7 +122,7 @@ fn e2e_f9_export_watermark_monotonic_and_persistence() {
         assert_eq!(got.last_exported_msg_id, 100);
         assert_eq!(got.last_exported_ts, 1_764_500_100);
 
-        // Regressive watermark must not overwrite higher msg_id / ts
+        // 回退的水位线不得覆盖更大的 msg_id / 时间戳
         let regressive = ExportWatermark {
             account_id: account_id.clone(),
             peer_id: 500_001,
@@ -140,7 +140,7 @@ fn e2e_f9_export_watermark_monotonic_and_persistence() {
         assert_eq!(after_reg.last_exported_msg_id, 100);
         assert_eq!(after_reg.last_exported_ts, 1_764_500_100);
 
-        // Equal watermark must preserve existing value
+        // 相同水位线保持原记录不变
         let equal = ExportWatermark {
             account_id: account_id.clone(),
             peer_id: 500_001,
@@ -159,7 +159,7 @@ fn e2e_f9_export_watermark_monotonic_and_persistence() {
         assert_eq!(after_eq.last_exported_ts, 1_764_500_100);
         assert_eq!(after_eq.updated_at, 1_764_500_250);
 
-        // Forward watermark must advance
+        // 更大的水位线应正常推进
         let advanced = ExportWatermark {
             account_id: account_id.clone(),
             peer_id: 500_001,
@@ -172,7 +172,7 @@ fn e2e_f9_export_watermark_monotonic_and_persistence() {
             .expect("upsert advanced watermark");
     }
 
-    // Reopen from disk to confirm durability
+    // 从磁盘重新打开数据库以确认持久化生效
     let reopened = Store::open(&db_path).expect("reopen store from disk");
     let persisted = reopened
         .get_watermark("acc_1001", 500_001)
@@ -623,7 +623,7 @@ fn e2e_f10_should_download_media_and_target_dedup() {
         MediaClass, deduplicate_export_targets, should_download_media,
     };
 
-    // 1. MetadataOnly rejects every downloadable class
+    // 1. MetadataOnly 策略拒绝所有可下载媒体类型
     assert_eq!(
         should_download_media(MediaPolicy::MetadataOnly, MediaClass::Photo, Some(100), 0),
         Err("metadata_only")
@@ -638,13 +638,13 @@ fn e2e_f10_should_download_media_and_target_dedup() {
         Err("metadata_only")
     );
 
-    // 2. NonDownloadable always rejected even under MediaPolicy::All
+    // 2. 即使在 MediaPolicy::All 下也跳过不可下载媒体
     assert_eq!(
         should_download_media(MediaPolicy::All, MediaClass::NonDownloadable, None, 0),
         Err("non_downloadable")
     );
 
-    // 3. Policy presets matrix
+    // 3. 媒体策略预设矩阵校验
     assert_eq!(
         should_download_media(MediaPolicy::ImagesOnly, MediaClass::Photo, Some(1024), 10),
         Ok(())
@@ -702,7 +702,7 @@ fn e2e_f10_should_download_media_and_target_dedup() {
         Ok(())
     );
 
-    // 4. Exact size boundaries (limit * 1024 * 1024 accepted, +1 rejected, 0 = unlimited)
+    // 4. 精确体积边界（等于上限放行，超出 1 字节拒绝，0 表示不限制）
     let two_mb: u64 = 2 * 1024 * 1024;
     assert_eq!(
         should_download_media(
@@ -732,7 +732,7 @@ fn e2e_f10_should_download_media_and_target_dedup() {
         Ok(())
     );
 
-    // 5. Target deduplication preserves first-seen order per (account_id, peer_id)
+    // 5. 导出目标按 (account_id, peer_id) 去重并保留首次出现顺序
     let deduped = deduplicate_export_targets(&[
         ExportTarget {
             account_id: "acc_1001".to_string(),
@@ -994,8 +994,8 @@ async fn e2e_f11_process_guard_cancel_during_drain_relaunches_under_3s() {
         cwd: Some(client_dir.clone()),
     };
 
-    // Exercise both immediate inspection and slow (75ms) OS process inspection in a loop
-    // to prove the Notify barrier deterministically fires after RelaunchArm is armed.
+    // 循环覆盖即时检测与慢速（75ms）进程检测两种场景，
+    // 确保 Notify 屏障在 RelaunchArm 激活后确定性触发。
     for inspector_delay in [Duration::ZERO, Duration::from_millis(75)] {
         let drained_notify = Arc::new(tokio::sync::Notify::new());
         let closer = Arc::new(NotifyingDrainCloser {
@@ -1433,7 +1433,7 @@ fn e2e_f12_sanitization_bva_matrix() {
         is_windows_reserved_name, sanitize_media_filename, sanitize_windows_name,
     };
 
-    // 1. All 22 Windows reserved device names (case-insensitive, with extensions & trailing spaces)
+    // 1. 全部 22 个 Windows 保留设备名（大小写不敏感、带扩展名与尾空格）
     let reserved = [
         "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
         "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
@@ -1449,14 +1449,14 @@ fn e2e_f12_sanitization_bva_matrix() {
         assert!(!is_windows_reserved_name(&safe_file), "sanitized file {safe_file} must not be reserved");
     }
 
-    // 2. Illegal & control chars (< > : " / \ | ? *, 0x00..0x1f, 0x7f)
+    // 2. 非法路径字符与控制字符（< > : " / \ | ? * 及 0x00..0x1f、0x7f）
     let illegal_input = "a<b>c:d\"e/f\\g|h?i*j\x01\x1f\x7fk.txt";
     let safe_illegal = sanitize_windows_name(illegal_input, "item", 64);
     for bad_ch in ['<', '>', ':', '"', '/', '\\', '|', '?', '*', '\x01', '\x1f', '\x7f'] {
         assert!(!safe_illegal.contains(bad_ch), "illegal char {bad_ch:?} survived in {safe_illegal:?}");
     }
 
-    // 3. Trailing dots and spaces stripped
+    // 3. 去除文件名末尾点号与空格
     let trailing = sanitize_windows_name("folder_name. . .   ", "item", 64);
     assert!(!trailing.ends_with('.'));
     assert!(!trailing.ends_with(' '));
@@ -1467,13 +1467,13 @@ fn e2e_f12_sanitization_bva_matrix() {
     assert!(!trailing_media.ends_with(' '));
     assert!(trailing_media.ends_with(".pdf"));
 
-    // 4. UTF-16 code unit clamping for CJK Ext B surrogate pairs + hash suffix
+    // 4. 针对中日韩扩展 B 区代理对执行 UTF-16 码元截断并附加哈希后缀
     let ext_b = "𠀀".repeat(30);
     let clamped = sanitize_windows_name(&ext_b, "chat", 48);
     assert!(clamped.encode_utf16().count() <= 48);
     assert!(clamped.contains('_'));
 
-    // 5. Empty, whitespace-only, and emoji-only fallbacks + collision dedup
+    // 5. 空串、纯空白、纯表情回退命名与重名消歧
     for empty_like in ["", "   \t  ", "🎉🚀🔥"] {
         let fb = sanitize_windows_name(empty_like, "chat", 48);
         assert!(fb.starts_with("chat_"), "expected deterministic fallback for {empty_like:?}, got {fb:?}");

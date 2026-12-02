@@ -19,10 +19,9 @@ pub use scanner::{
     resolve_process_candidate, resolve_roaming_appdata_dir, scan_clients, scan_with_store,
 };
 
-/// Normalizes a filesystem path for display and storage:
-/// canonicalizes if present on disk (falling back to lexical normalization),
-/// strips Windows `\\?\` / `\\?\UNC\` extended-length prefixes, normalizes
-/// path separators, and trims redundant trailing separators.
+/// 规范化用于展示与存储的文件系统路径：
+/// 目录存在时优先解析规范路径（否则回退词法规范化），
+/// 去除 Windows `\\?\` 与 `\\?\UNC\` 扩展长度前缀，统一分隔符并裁剪多余尾斜杠。
 pub fn normalize_display_path(path: &Path) -> PathBuf {
     let resolved = fs::canonicalize(path).unwrap_or_else(|_| lexical_normalize(path));
     let raw = resolved.to_string_lossy();
@@ -58,9 +57,9 @@ pub fn normalize_display_path(path: &Path) -> PathBuf {
     }
 }
 
-/// Returns the canonical deduplication key for a `tdata` directory path.
+/// 生成 `tdata` 目录路径的规范去重键。
 ///
-/// On Windows, keys are lowercased for case-insensitive filesystem parity.
+/// 在 Windows 下统一转为小写，以匹配大小写不敏感的文件系统语义。
 pub fn canonical_tdata_key(path: &Path) -> String {
     let display = normalize_display_path(path).to_string_lossy().into_owned();
     if cfg!(windows) {
@@ -70,7 +69,7 @@ pub fn canonical_tdata_key(path: &Path) -> String {
     }
 }
 
-/// Derives a deterministic `client_<16-hex>` identifier from a `tdata` path.
+/// 根据规范化 `tdata` 路径派生稳定的 `client_<16位十六进制>` 客户端标识。
 pub fn derive_client_id(tdata_path: &Path) -> String {
     let key = canonical_tdata_key(tdata_path);
     let digest = sha256_bytes(key.as_bytes());
@@ -82,9 +81,9 @@ pub fn derive_client_id(tdata_path: &Path) -> String {
     format!("client_{hex}")
 }
 
-/// Merges freshly discovered clients with stored database records, preserving
-/// user-configured settings (`display_name`, `proxy`, `auto_restart_client`),
-/// existing `id`s, fallback launch metadata, and cached accounts when locked.
+/// 将本次扫描发现的客户端与数据库既有记录合并，保留用户自定义配置
+/// （`display_name`、`proxy`、`auto_restart_client`）、既有 `id`、备用启动信息
+/// 以及客户端处于密码锁定状态时的缓存账号列表。
 pub fn merge_with_stored_clients(
     discovered: Vec<ClientWithAccounts>,
     stored: Vec<ClientWithAccounts>,
@@ -278,7 +277,7 @@ fn lexical_normalize(path: &Path) -> PathBuf {
     out
 }
 
-/// FIPS 180-4 SHA-256 digest via RustCrypto `sha2` used for deterministic IDs and bundle hashes.
+/// 基于 RustCrypto `sha2` 计算标准 SHA-256 摘要，用于确定性标识与归档文件名哈希。
 pub(crate) fn sha256_bytes(input: &[u8]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
 
@@ -378,7 +377,7 @@ mod tests {
         assert_eq!(c.exe_path.as_deref(), Some(r"C:\Sample\PortableA\Telegram.exe"));
         assert_eq!(c.accounts.len(), 1);
 
-        // Must upsert cleanly without UNIQUE(tdata_path) constraint error.
+        // 应正常合并更新，不触发 UNIQUE(tdata_path) 唯一约束错误。
         store.upsert_clients(&merged).expect("upsert merged clients");
     }
 
@@ -417,7 +416,7 @@ mod tests {
             .upsert_accounts(&client_id, &stored_client.accounts)
             .expect("seed accounts");
 
-        // Fresh unlocked scan from tdata_bridge yields None for profile fields.
+        // 通过 tdata_bridge 解锁后首次扫描得到的账号资料字段为空（None）。
         let fresh_unlocked = vec![ClientWithAccounts {
             id: client_id.clone(),
             display_name: "UnlockedProfile".to_string(),
@@ -454,7 +453,7 @@ mod tests {
         );
         assert_eq!(merged[0].accounts[0].last_synced_at, Some(1_700_000_000));
 
-        // Even if raw None-profile accounts are upserted directly, Store preserves cached metadata.
+        // 即使直接写入资料字段为 None 的账号记录，Store 也应保留原有缓存资料。
         let raw_none_accounts = vec![AccountSlot {
             id: format!("{client_id}:100001"),
             client_id: client_id.clone(),

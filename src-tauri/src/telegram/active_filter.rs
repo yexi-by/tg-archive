@@ -28,9 +28,8 @@ const MAX_FLOOD_WAIT_ATTEMPTS: usize = 3;
 const PREVIEW_MAX_CHARS: usize = 120;
 const EARLY_STOP_CONSECUTIVE_OLDER: usize = 20;
 
-/// Tracks consecutive non-pinned dialogs older than `start_ts` so dialog pagination
-/// can terminate safely once past the active time window without missing pinned dialogs
-/// or minor server-side timestamp jitter.
+/// 统计连续早于 `start_ts` 的非置顶会话数，在离开目标时间窗口后安全提前停止翻页，
+/// 同时避免漏掉置顶会话或受服务端时间戳轻微抖动影响。
 #[derive(Debug, Clone, Copy)]
 pub struct NonPinnedEarlyStop {
     start_ts: Option<i64>,
@@ -47,7 +46,7 @@ impl NonPinnedEarlyStop {
         }
     }
 
-    /// Observes a single dialog and returns `true` when pagination should stop early.
+    /// 观察单个会话并在满足早停条件时返回 `true`。
     pub fn observe(&mut self, is_pinned: bool, last_msg_ts: i64) -> bool {
         let Some(bound) = self.start_ts else {
             return false;
@@ -76,7 +75,7 @@ pub enum PruningDecision {
     ProbeBoundary,
 }
 
-/// Pure Stage 1-3 classification for bounded `[start_ts, end_ts]` windows.
+/// 针对闭合时间窗 `[start_ts, end_ts]` 执行纯逻辑三阶段分类。
 pub fn classify_dialog_stage(last_msg_ts: i64, start_ts: i64, end_ts: i64) -> PruningDecision {
     if start_ts > end_ts {
         return PruningDecision::Exclude;
@@ -90,7 +89,7 @@ pub fn classify_dialog_stage(last_msg_ts: i64, start_ts: i64, end_ts: i64) -> Pr
     }
 }
 
-/// Optional-bound Stage 1-3 classification. Validates `start_ts <= end_ts` when both are set.
+/// 支持开放端点的三阶段分类；同时指定起止时间时校验 `start_ts <= end_ts`。
 pub fn classify_dialog_stage_opt(
     last_msg_ts: i64,
     start_ts: Option<i64>,
@@ -100,7 +99,7 @@ pub fn classify_dialog_stage_opt(
         && s > e
     {
         return Err(AppError::InvalidInput(format!(
-            "start_ts ({s}) cannot exceed end_ts ({e})"
+            "开始时间戳（{s}）不能晚于结束时间戳（{e}）"
         )));
     }
 
@@ -119,7 +118,7 @@ pub fn classify_dialog_stage_opt(
     Ok(PruningDecision::Include)
 }
 
-/// Evaluates minimal `GetHistory(offset_date = end_ts + 1, limit = 1)` timestamps.
+/// 评估 `GetHistory(offset_date = end_ts + 1, limit = 1)` 边界探测返回的消息时间戳。
 pub fn evaluate_boundary_probe(probe_msg_dates: &[i64], start_ts: i64, end_ts: i64) -> bool {
     if start_ts > end_ts {
         return false;
@@ -132,8 +131,7 @@ pub fn evaluate_boundary_probe(probe_msg_dates: &[i64], start_ts: i64, end_ts: i
         .is_some_and(|newest| newest >= start_ts)
 }
 
-/// Optional-bound variant of [`evaluate_boundary_probe`] returning the newest
-/// in-window message timestamp when a boundary probe succeeds.
+/// [`evaluate_boundary_probe`] 的可选边界版本：边界探测命中时返回窗口内最新消息时间戳。
 pub fn find_boundary_probe_match_ts(
     probe_msg_dates: &[i64],
     start_ts: Option<i64>,
@@ -152,7 +150,7 @@ pub fn find_boundary_probe_match_ts(
         .filter(|&newest| start_ts.is_none_or(|s| newest >= s))
 }
 
-/// Optional-bound variant of [`evaluate_boundary_probe`].
+/// [`evaluate_boundary_probe`] 的可选边界判定版本。
 pub fn evaluate_boundary_probe_opt(
     probe_msg_dates: &[i64],
     start_ts: Option<i64>,
@@ -161,10 +159,10 @@ pub fn evaluate_boundary_probe_opt(
     find_boundary_probe_match_ts(probe_msg_dates, start_ts, end_ts).is_some()
 }
 
-/// Computes `messages.getHistory` `offset_date` safely.
+/// 安全计算 `messages.getHistory` 所需的 `offset_date`。
 ///
-/// In Telegram MTProto, `offset_date == 0` means "unbounded from newest".
-/// Negative `end_ts` values cannot contain positive Unix-timestamp messages and short-circuit to `None`.
+/// 在 Telegram MTProto 中，`offset_date == 0` 表示“从最新消息起不设上界”；
+/// 负数 `end_ts` 不可能包含正 Unix 时间戳消息，直接短路返回 `None`。
 pub fn compute_boundary_probe_offset_date(end_ts: i64) -> Option<i32> {
     if end_ts < 0 {
         return None;
@@ -173,8 +171,7 @@ pub fn compute_boundary_probe_offset_date(end_ts: i64) -> Option<i32> {
     i32::try_from(clamped).ok()
 }
 
-/// Classifies a `grammers_client::peer::Peer` into one of the 5 `ChatType` variants
-/// and returns its primary non-empty `@username` (without `@`).
+/// 将 `grammers_client::peer::Peer` 归类为 5 种 `ChatType` 之一，并返回首个非空用户名（不含 `@`）。
 pub fn classify_peer_chat_type(peer: &Peer) -> (ChatType, Option<String>) {
     let username = peer
         .username()
@@ -249,7 +246,7 @@ fn classify_raw_chat(chat: &tl::enums::Chat) -> (ChatType, Option<String>, Strin
     }
 }
 
-/// Converts a `tl::enums::InputPeer` to a Bot API dialog ID without panicking on `InputPeer::Empty`.
+/// 将 `tl::enums::InputPeer` 转换为 Bot API 会话 ID，对 `InputPeer::Empty` 安全返回 `None`。
 pub fn input_peer_to_bot_api_id(
     input_peer: &tl::enums::InputPeer,
     self_user_id: i64,
@@ -432,7 +429,7 @@ pub fn match_dialog_folders(
     matched
 }
 
-/// Deduplicates dialogs by `(account_id, peer_id)` before `Store::replace_account_dialogs`.
+/// 在写入 `Store::replace_account_dialogs` 前按 `(account_id, peer_id)` 对会话去重。
 pub fn deduplicate_dialogs_by_peer(dialogs: Vec<DialogItem>) -> Vec<DialogItem> {
     let records = dialogs
         .into_iter()
@@ -447,8 +444,7 @@ pub fn deduplicate_dialogs_by_peer(dialogs: Vec<DialogItem>) -> Vec<DialogItem> 
         .collect()
 }
 
-/// Deduplicates synced dialog records by `(account_id, peer_id)` while preserving
-/// any boundary-probed in-window message timestamp.
+/// 按 `(account_id, peer_id)` 去重已同步会话记录，同时保留边界探测到的窗口内消息时间戳。
 pub fn deduplicate_cached_dialogs_by_peer(
     dialogs: Vec<CachedDialogRecord>,
 ) -> Vec<CachedDialogRecord> {
@@ -502,7 +498,7 @@ pub fn deduplicate_cached_dialogs_by_peer(
     out
 }
 
-/// Masks phone numbers so raw phone numbers are never stored in SQLite or sent to UI.
+/// 对手机号做脱敏掩码处理，确保原始号码既不写入 SQLite 也不传给前端。
 pub fn mask_phone_number(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -637,16 +633,16 @@ pub fn build_sync_acquire_options(
     }
 }
 
-/// Synchronizes live dialogs & profiles for the requested client and account slots.
+/// 同步目标客户端与账号槽位的实时活跃会话与账号资料。
 ///
-/// Order of operations:
-/// 1. Validate date bounds (`start_ts <= end_ts`).
-/// 2. Unlock `tdata` in memory BEFORE acquiring `ClientSessionLease` (fail fast on passcode error).
-/// 3. Acquire `ClientSessionLease` (closes only matching running client if configured/confirmed).
-/// 4. Connect each target account slot, sync `get_me()`, `GetDialogFilters`, and dialogs with
-///    three-stage pruning (`< start_ts`, `[start_ts, end_ts]`, `> end_ts` `GetHistory` probe).
-/// 5. Persist deduplicated dialogs and refreshed `AccountSlot` profile to SQLite.
-/// 6. Always shut down `TelegramSessionHandle` and release `ClientSessionLease`.
+/// 执行顺序：
+/// 1. 校验时间范围（`start_ts <= end_ts`）。
+/// 2. 在申请 `ClientSessionLease` 之前先在内存中解锁 `tdata`（密码错误时快速失败，不关闭客户端）。
+/// 3. 获取 `ClientSessionLease`（按配置或确认优雅关闭匹配该目录的客户端进程）。
+/// 4. 逐个连接账号槽位，拉取 `get_me()`、`GetDialogFilters` 并执行三阶段会话筛选
+///    （`< start_ts` 跳过、`[start_ts, end_ts]` 直接入选、`> end_ts` 触发 `GetHistory` 边界探测）。
+/// 5. 将去重后的会话缓存与最新账号资料写入 SQLite。
+/// 6. 无论成功或失败，始终优雅关闭 `TelegramSessionHandle` 并释放 `ClientSessionLease`。
 pub async fn sync_client_active_dialogs(
     store: &Store,
     client: &ClientWithAccounts,
@@ -664,7 +660,7 @@ pub async fn sync_client_active_dialogs(
         && s > e
     {
         return Err(AppError::InvalidInput(format!(
-            "start_ts ({s}) cannot exceed end_ts ({e})"
+            "开始时间戳（{s}）不能晚于结束时间戳（{e}）"
         )));
     }
 
@@ -685,7 +681,7 @@ pub async fn sync_client_active_dialogs(
             .collect();
         if filtered.is_empty() {
             return Err(AppError::NotFound(format!(
-                "none of the requested account_ids matched client {}",
+                "请求的 account_ids 均不属于客户端 {}",
                 client.id
             )));
         }
@@ -856,7 +852,7 @@ pub async fn sync_candidates_with_probe_driver<D: DialogProbeDriver>(
         && s > e
     {
         return Err(AppError::InvalidInput(format!(
-            "start_ts ({s}) cannot exceed end_ts ({e})"
+            "开始时间戳（{s}）不能晚于结束时间戳（{e}）"
         )));
     }
     let wanted_types: Option<HashSet<ChatType>> = (!req.chat_types.is_empty())
@@ -1654,7 +1650,7 @@ mod tests {
         let spec = FolderSpec::from_tl(&filter, self_uid).expect("build FolderSpec");
         assert_eq!(spec.title, "项目协作");
 
-        // 1. Contact DirectMessage matches `contacts: true`
+        // 1. 联系人私聊命中 `contacts: true`
         assert!(spec.matches(&DialogMetadataForFolder {
             peer_id: alice_uid,
             chat_type: ChatType::DirectMessage,
@@ -1665,7 +1661,7 @@ mod tests {
             is_archived: false,
         }));
 
-        // 2. Non-contact DirectMessage rejected because `non_contacts: false`
+        // 2. 非联系人私聊因 `non_contacts: false` 被排除
         assert!(!spec.matches(&DialogMetadataForFolder {
             peer_id: bob_uid,
             chat_type: ChatType::DirectMessage,
@@ -1676,7 +1672,7 @@ mod tests {
             is_archived: false,
         }));
 
-        // 3. Bot in `pinned_peers` overrides `bots: false`, `exclude_muted`, and `exclude_archived`
+        // 3. 位于 `pinned_peers` 中的机器人可覆盖 `bots: false`、`exclude_muted` 与 `exclude_archived`
         assert!(spec.matches(&DialogMetadataForFolder {
             peer_id: bot_uid,
             chat_type: ChatType::DirectMessage,
@@ -1687,7 +1683,7 @@ mod tests {
             is_archived: true,
         }));
 
-        // 4. BasicGroup matches `groups: true`, blocked if muted or archived
+        // 4. 普通群组命中 `groups: true`，但静音或归档时会被排除
         assert!(spec.matches(&DialogMetadataForFolder {
             peer_id: basic_peer_id,
             chat_type: ChatType::BasicGroup,
@@ -1716,7 +1712,7 @@ mod tests {
             is_archived: true,
         }));
 
-        // 5. PrivateGroup matches `groups: true`
+        // 5. 私有群组命中 `groups: true`
         assert!(spec.matches(&DialogMetadataForFolder {
             peer_id: private_peer_id,
             chat_type: ChatType::PrivateGroup,
@@ -1727,7 +1723,7 @@ mod tests {
             is_archived: false,
         }));
 
-        // 6. Supergroup in `exclude_peers` is excluded even though `groups: true`
+        // 6. 位于 `exclude_peers` 中的超级群组即使 `groups: true` 也会被排除
         assert!(!spec.matches(&DialogMetadataForFolder {
             peer_id: supergroup_peer_id,
             chat_type: ChatType::Supergroup,
@@ -1738,7 +1734,7 @@ mod tests {
             is_archived: false,
         }));
 
-        // 7. Channel in `include_peers` is included even though `broadcasts: false`
+        // 7. 位于 `include_peers` 中的频道即使 `broadcasts: false` 也会被纳入
         assert!(spec.matches(&DialogMetadataForFolder {
             peer_id: channel_peer_id,
             chat_type: ChatType::Channel,
@@ -1749,7 +1745,7 @@ mod tests {
             is_archived: true,
         }));
 
-        // 8. `exclude_read` check
+        // 8. 验证 `exclude_read` 已读过滤规则
         let unread_only = FolderSpec {
             exclude_read: true,
             ..spec.clone()
@@ -1764,7 +1760,7 @@ mod tests {
             is_archived: false,
         }));
 
-        // 9. `DialogFilterChatlist` evaluates explicit peers only
+        // 9. `DialogFilterChatlist` 仅匹配显式列出的会话
         let chatlist = tl::enums::DialogFilter::Chatlist(tl::types::DialogFilterChatlist {
             has_my_invites: false,
             title_noanimate: false,
@@ -2217,7 +2213,7 @@ mod tests {
             .expect("probe boundary dialog synced");
         assert_eq!(probe_hit_synced.last_message_at, end_ts + 3600);
 
-        // Immediately simulate appStore.refreshDialogs() -> Store::query_dialogs(start_ts, end_ts)
+        // 立即模拟前端 appStore.refreshDialogs() -> Store::query_dialogs(start_ts, end_ts) 检索
         let queried = store
             .query_dialogs(&DialogQueryFilter {
                 account_ids: vec![slot.id.clone()],
@@ -2242,17 +2238,17 @@ mod tests {
         }
 
         let mut tracker = NonPinnedEarlyStop::new(Some(1_000), 3);
-        // Old pinned dialogs must never trigger early stop
+        // 置顶的旧会话绝不能触发早停
         for _ in 0..5 {
             assert!(!tracker.observe(true, 100));
         }
-        // Two old non-pinned dialogs, then one in-window resets consecutive counter
+        // 两个旧非置顶会话后若出现窗口内会话，应重置连续计数
         assert!(!tracker.observe(false, 999));
         assert!(!tracker.observe(false, 500));
         assert!(!tracker.observe(false, 1_000));
-        // Zero timestamp dialogs are ignored
+        // 时间戳为 0 的异常会话应被忽略
         assert!(!tracker.observe(false, 0));
-        // Now 3 consecutive non-pinned dialogs older than start_ts trigger early stop
+        // 连续 3 个早于 start_ts 的非置顶会话触发安全早停
         assert!(!tracker.observe(false, 950));
         assert!(!tracker.observe(false, 900));
         assert!(tracker.observe(false, 850));

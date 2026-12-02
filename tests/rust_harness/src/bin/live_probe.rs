@@ -281,7 +281,7 @@ async fn wait_for_telegram_ready(
     if active_pids.is_empty() {
         return Err("Telegram.exe did not become alive within timeout".to_string());
     }
-    // Allow Qt window loop to create HWNDs cleanly before any subsequent ProcessGuard::acquire.
+    // 等待 Qt 主循环完成窗口句柄创建，再进入后续 ProcessGuard::acquire。
     tokio::time::sleep(Duration::from_secs(3)).await;
     let still_alive: Vec<u32> = find_matching_telegram_pids(target_tdata_key, appdata_dir)?
         .into_iter()
@@ -332,7 +332,7 @@ fn select_small_active_dialog(dialogs: &[DialogItem]) -> Option<&DialogItem> {
         candidates = active;
     }
 
-    // Prefer lowest unread count and most recent activity so the bounded export stays quick.
+    // 优先挑选未读数少且近期活跃的会话，保证有界实网验证快速完成。
     candidates.sort_by(|a, b| {
         a.unread_count
             .cmp(&b.unread_count)
@@ -470,7 +470,7 @@ async fn run_live_probe(workspace: &mut LiveWorkspaceGuard) -> Result<serde_json
     let store = Store::open(&db_path).map_err(|e| format!("Store::open failed: {e}"))?;
     let app_state = Arc::new(AppState::with_store(store));
 
-    // AC 1: Discovery without phone/QR login
+    // 验收项 1：免手机号/二维码扫码自动发现本机客户端
     let mut clients = scan_with_store(&app_state.store, &app_state.passcode_vault)
         .map_err(|e| format_err_safe("scan_with_store failed", &e))?;
 
@@ -500,7 +500,7 @@ async fn run_live_probe(workspace: &mut LiveWorkspaceGuard) -> Result<serde_json
     }
     let initial_account_count = target_client.accounts.len();
 
-    // Ensure Telegram.exe is running before AC 2 close/relaunch test
+    // 在执行验收项 2 的关闭与重启验证前，确保 Telegram.exe 处于运行状态
     let mut pre_pids = find_matching_telegram_pids(&target_tdata_key, appdata_dir.as_deref())?;
     if pre_pids.is_empty() {
         let exe_path = target_client
@@ -523,7 +523,7 @@ async fn run_live_probe(workspace: &mut LiveWorkspaceGuard) -> Result<serde_json
         .await?;
     }
 
-    // AC 2 & AC 3: ProcessGuard close/relaunch + read-only active chat filtering
+    // 验收项 2 & 3：ProcessGuard 优雅关闭重启 + 只读活跃会话筛选
     let now_ts = now_unix_ts();
     let sync_sink = VecProgressSink::new();
     let mut synced_dialogs = {
@@ -612,7 +612,7 @@ async fn run_live_probe(workspace: &mut LiveWorkspaceGuard) -> Result<serde_json
         return Err("account count dropped after sync relaunch".to_string());
     }
 
-    // AC 2 & AC 4: Bounded read-only export bundle for 1 small active dialog
+    // 验收项 2 & 4：对 1 个小型活跃会话执行有界只读导出归档
     let chosen_dialog = select_small_active_dialog(&synced_dialogs)
         .ok_or_else(|| "no active dialog available for bounded export".to_string())?
         .clone();
@@ -678,7 +678,7 @@ async fn run_live_probe(workspace: &mut LiveWorkspaceGuard) -> Result<serde_json
     )
     .await?;
 
-    // AC 5: Mid-task cancellation (< 3s SLA) with graceful Telegram.exe relaunch
+    // 验收项 5：任务中途取消（< 3 秒响应）并自动恢复 Telegram.exe
     let mut cancel_targets: Vec<ExportTarget> = Vec::new();
     let mut seen_targets: HashSet<(String, i64)> = HashSet::new();
     for d in synced_dialogs
@@ -786,14 +786,14 @@ async fn run_live_probe(workspace: &mut LiveWorkspaceGuard) -> Result<serde_json
         return Err("account count dropped after AC 5 cancellation relaunch".to_string());
     }
 
-    // Post-check: verify key_datas was never modified
+    // 事后复核：确认原始 key_datas 文件未被改动
     let post_meta = fs::metadata(&key_datas_path)
         .map_err(|e| format!("failed to re-stat tdata key_datas: {e}"))?;
     if post_meta.len() != pre_len || post_meta.modified().ok() != pre_modified {
         return Err("tdata key_datas metadata changed during live verification".to_string());
     }
 
-    // Clean up AC 5 temporary cancel bundle and temp DB before returning (keep AC 4 bundle only if caller validates it)
+    // 返回前清理验收项 5 临时取消产物与临时数据库（验收项 4 产物仅按调用方要求保留）
     let _ = fs::remove_dir_all(&cancel_out_dir);
     drop(cancel_sink);
     drop(app_state);
@@ -904,7 +904,7 @@ mod tests {
             r"first <APPDATA>\a and second <APPDATA>\b plus <LOCALAPPDATA>\c and <USERPROFILE>\d"
         );
 
-        // Ensure overlapping placeholder/needle cannot cause infinite loop.
+        // 防止占位符与目标串重叠引发死循环替换。
         let self_referential = redact_env_paths_with("abc and ABC", &[("abc", "prefix_abc_suffix")]);
         assert_eq!(self_referential, "prefix_abc_suffix and prefix_abc_suffix");
     }

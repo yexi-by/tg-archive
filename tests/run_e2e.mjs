@@ -316,7 +316,7 @@ async function runSelfCheck() {
     }
   };
 
-  // 1. R5 Harness Hygiene
+  // 1. R5 脱敏与测试夹具卫生自检
   await runCheck('R5 Harness Hygiene Scan', async () => {
     const files = walkFiles(TESTS_DIR);
     assert(files.length >= 8, `expected >= 8 files under tests/, found ${files.length}`);
@@ -324,7 +324,7 @@ async function runSelfCheck() {
       const text = fs.readFileSync(f, 'utf8');
       assertR5Neutral(text, path.relative(TESTS_DIR, f));
     }
-    // Negative checks on assertR5Neutral using dynamically constructed inputs
+    // 使用动态构造样本验证 assertR5Neutral 能准确拦截违规内容
     const badPath = ['C:', 'Users', 'demo_person', 'Documents'].join('\\');
     assert.throws(() => assertR5Neutral(badPath, 'neg-path'), /R5 violation/);
     const badJsonPath = ['C:', 'Users', 'demo_person', 'docs'].join('\\\\');
@@ -338,14 +338,14 @@ async function runSelfCheck() {
     assert.throws(() => assertR5Neutral(`key_${'b'.repeat(512)}`, 'neg-key-prefix'), /R5 violation/);
     assert.throws(() => assertR5Neutral(`a${'b'.repeat(512)}`, 'neg-key-513'), /R5 violation/);
 
-    // Positive checks for allowed paths and shorter hex strings
+    // 正向校验允许的中性路径与常规短十六进制串
     assertR5Neutral(['C:', 'Users', 'Public', 'Documents'].join('\\'), 'pos-public');
     assertR5Neutral(['C:', 'Users', '<placeholder>', 'tdata'].join('\\'), 'pos-placeholder');
     assertR5Neutral('a'.repeat(64), 'pos-sha256');
     return `scanned ${files.length} files clean`;
   });
 
-  // 2. 5k Synthetic Dialogs + node:sqlite < 100ms + TempDir cleanup
+  // 2. 5,000 合成会话 + node:sqlite <100ms 检索 + 临时目录回收
   await runCheck('5k Synthetic Dialogs & SQLite <100ms + Temp Cleanup', async () => {
     const dataset = generateSyntheticDialogs(5000);
     assert.equal(dataset.dialogs.length, 5000);
@@ -404,7 +404,7 @@ async function runSelfCheck() {
     return '5000 rows seeded; 3 queries < 100ms; temp cleanup verified';
   });
 
-  // 3. Loopback HTTP CONNECT & RFC 1928 SOCKS5 proxies
+  // 3. 本地回环 HTTP CONNECT 与 RFC 1928 SOCKS5 代理自检
   await runCheck('Loopback HTTP CONNECT & SOCKS5 Proxies', async () => {
     const echo = await startEchoServer();
     const httpProxy = await startHttpConnectProxy({
@@ -415,7 +415,7 @@ async function runSelfCheck() {
     });
 
     try {
-      // Unauthenticated HTTP CONNECT must fail with 407
+      // 未鉴权的 HTTP CONNECT 请求必须返回 407
       await assert.rejects(
         connectViaHttpConnect({
           proxyPort: httpProxy.port,
@@ -426,7 +426,7 @@ async function runSelfCheck() {
       );
       assert.equal(httpProxy.stats.rejectedAuth, 1);
 
-      // Authenticated HTTP CONNECT tunnel roundtrip
+      // 已鉴权的 HTTP CONNECT 隧道双向收发
       const httpTun = await connectViaHttpConnect({
         proxyPort: httpProxy.port,
         targetHost: '127.0.0.1',
@@ -441,7 +441,7 @@ async function runSelfCheck() {
       httpTun.socket.destroy();
       assert.equal(httpEcho, 'ping-http-connect');
 
-      // Wrong SOCKS5 credentials must fail
+      // 错误的 SOCKS5 凭据必须被拒绝
       await assert.rejects(
         connectViaSocks5({
           proxyPort: socksProxy.port,
@@ -453,7 +453,7 @@ async function runSelfCheck() {
       );
       assert.equal(socksProxy.stats.rejectedAuth, 1);
 
-      // Authenticated SOCKS5 tunnel roundtrip
+      // 已鉴权的 SOCKS5 隧道双向收发
       const s5Tun = await connectViaSocks5({
         proxyPort: socksProxy.port,
         targetHost: '127.0.0.1',
@@ -469,7 +469,7 @@ async function runSelfCheck() {
       assert.equal(s5Echo, 'ping-socks5-rfc1928');
       assert.equal(socksProxy.stats.connections.length, 1);
 
-      // Malformed HTTP CONNECT port (e.g. 80abc) must return 400 Bad Request (not 502)
+      // 非法 HTTP CONNECT 端口（如 80abc）必须返回 400 而非 502
       const badPortStatus = await new Promise((resolve, reject) => {
         const sock = net.connect(httpProxy.port, '127.0.0.1', () => {
           const authTok = Buffer.from('proxy_user:proxy_pass', 'utf8').toString('base64');
@@ -497,7 +497,7 @@ async function runSelfCheck() {
       });
       assert(badPortStatus.startsWith('HTTP/1.1 400'), `expected 400 Bad Request, got: ${badPortStatus}`);
 
-      // Invalid SOCKS5 auth subVer (0x02 != 0x01) must reply [0x01, 0x01] and close promptly without hanging
+      // 非法 SOCKS5 鉴权子版本（0x02 != 0x01）必须返回 [0x01, 0x01] 并立即断开
       const badSubVerResult = await new Promise((resolve, reject) => {
         const sock = net.connect(socksProxy.port, '127.0.0.1', () => {
           sock.write(Buffer.from([0x05, 0x01, 0x02]));
@@ -535,7 +535,7 @@ async function runSelfCheck() {
       });
       assert.deepEqual(badSubVerResult.authReply, [0x01, 0x01]);
 
-      // IPv6 ::1 echo + SOCKS5 atyp=0x04 roundtrip (if host supports IPv6 loopback)
+      // 若宿主支持 IPv6 回环，验证 ::1 回显与 SOCKS5 atyp=0x04 隧道
       let ipv6Note = 'ipv6-skipped';
       let echo6 = null;
       try {
@@ -575,7 +575,7 @@ async function runSelfCheck() {
     }
   });
 
-  // 4. Dummy child process lifecycle & force-kill
+  // 4. 模拟子进程生命周期与强杀清理自检
   await runCheck('Dummy Process Lifecycle & Isolation', async () => {
     const p1 = await spawnDummyProcess({ args: ['-workdir', 'synthetic_a'], hangMode: false });
     const p2 = await spawnDummyProcess({ args: ['-workdir', 'synthetic_b'], hangMode: true });
@@ -599,13 +599,13 @@ async function runSelfCheck() {
     }
   });
 
-  // 5. Schema & Windows Path Validators
+  // 5. 归档包 Schema 与 Windows 路径校验器自检
   await runCheck('Schema & Windows Path Validators', async () => {
     const dataset = generateSyntheticDialogs(5);
     validateClientWithAccounts(dataset.clients[0]);
     validateDialogItem(dataset.dialogs[0]);
 
-    // Reject secret fields (snake_case, camelCase, prefixed/hex variants)
+    // 拒绝各类敏感字段名（snake_case、camelCase、带前缀/十六进制变体）
     for (const secretKey of ['auth_key', 'authKey', 'authKeyBytes', 'auth_key_hex', 'session_key', 'passcodePlain']) {
       const badClient = structuredClone(dataset.clients[0]);
       badClient.accounts[0][secretKey] = 'deadbeef';
@@ -780,7 +780,7 @@ async function runSelfCheck() {
     for (const bad of ['CON', 'CON .txt', 'nul.txt', 'COM1', 'LPT9', 'bad<name>.md', 'trail.', 'space ', 'a/b/../c']) {
       assert.equal(validateWindowsSafePath(bad).valid, false, `must reject "${bad}"`);
     }
-    // Exact MAX_PATH boundary: base "D:\e" (4) + "\" (1) + 254 = 259 (valid) vs + 255 = 260 (invalid)
+    // 精确 MAX_PATH 边界：基准 "D:\e"(4) + "\"(1) + 254 = 259（有效）对比 + 255 = 260（超限）
     const max254Rel = `${'a'.repeat(250)}.txt`;
     const over255Rel = `${'a'.repeat(251)}.txt`;
     assert.equal(validateWindowsSafePath(max254Rel, 'D:\\e').valid, true, '259-char path must be valid');
@@ -788,7 +788,7 @@ async function runSelfCheck() {
     return 'models, bundle schemas, and Windows path constraints verified';
   });
 
-  // 6. Headless Edge/Chrome + tauri_mock.mjs 5k bridge (exercising real @tauri-apps/api/core.js when present)
+  // 6. 无头 Edge/Chrome + tauri_mock.mjs 5,000 会话桥接自检
   await runCheck('Playwright Headless Browser + Tauri 5k Mock Bridge', async () => {
     const tauriApiRoot = path.join(WORKSPACE_ROOT, 'node_modules', '@tauri-apps', 'api');
     const hasRealTauriApi = fs.existsSync(path.join(tauriApiRoot, 'core.js'));
@@ -1134,7 +1134,7 @@ async function runNormalTierMode(opts) {
       failCount += 1;
     }
     if (data.details?.error?.code === 'ERR_TEST_FAILURE' && data.details?.error?.failureType === 'testCodeFailure') {
-      // counted via test:fail
+      // 失败计数已由 test:fail 事件统计
     }
   });
   stream.on('test:skip', (data) => {

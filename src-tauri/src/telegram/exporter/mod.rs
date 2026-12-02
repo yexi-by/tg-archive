@@ -99,7 +99,7 @@ impl ExportProgressSink for TauriChannelExportProgressSink {
 }
 
 
-/// Deduplicates `ExportTarget` items by `(account_id, peer_id)` preserving first-seen order.
+/// 按 `(account_id, peer_id)` 对导出目标去重并保留首次出现顺序。
 pub fn deduplicate_export_targets(targets: &[ExportTarget]) -> Vec<ExportTarget> {
     let mut seen = HashSet::with_capacity(targets.len());
     let mut deduped = Vec::with_capacity(targets.len());
@@ -130,8 +130,7 @@ struct PlannedExportBatches {
     cached_dialogs: HashMap<(String, i64), DialogItem>,
 }
 
-/// Validates request parameters, resolves stored client/account records, groups targets
-/// deterministically by `client_id` -> `account_id`.
+/// 校验导出请求参数，解析数据库中的客户端与账号记录，并按 `client_id` -> `account_id` 确定性分组。
 fn plan_export_batches(store: &Store, req: &ExportTaskRequest) -> AppResult<PlannedExportBatches> {
     if req.targets.is_empty() {
         return Err(AppError::InvalidInput(
@@ -251,8 +250,8 @@ pub fn build_export_acquire_options(
     }
 }
 
-/// Unlocks ALL involved `tdata` directories in memory BEFORE acquiring any `ClientSessionLease`
-/// so passcode errors or missing key files fail fast without closing running Telegram Desktop clients.
+/// 在申请任何 `ClientSessionLease` 之前先在内存中解锁全部涉及的 `tdata` 目录，
+/// 确保密码错误或缺失密钥文件时快速失败，不误关运行中的 Telegram Desktop 客户端。
 async fn unlock_all_tdata_batches(
     batches: &mut [ClientBatch],
     passcode_vault: &PasscodeVault,
@@ -302,9 +301,8 @@ async fn unlock_all_tdata_batches(
     Ok(())
 }
 
-/// Executes a multi-client, multi-account batch export with fail-fast `tdata` unlock,
-/// per-client `ProcessGuard` leases, `InitTakeoutSession` -> `GetHistory` fallback,
-/// incremental watermarks, bounded concurrent media downloads, and `< 3s` cancellation.
+/// 执行跨客户端、多账号批量导出：包含快速失败 `tdata` 解锁、按客户端隔离的 `ProcessGuard` 租约、
+/// `InitTakeoutSession` 到 `GetHistory` 自动降级、增量水位线、有界并发媒体下载及 3 秒内响应取消。
 pub async fn export_batch(
     store: &Store,
     passcode_vault: &PasscodeVault,
@@ -353,7 +351,7 @@ async fn export_batch_with_unlock_hook(
     };
     let mut writer = ExportBundleWriter::new(bundle_config)?;
 
-    // Fail-fast in-memory unlock BEFORE touching any running Telegram Desktop process.
+    // 在触碰任何运行中的 Telegram Desktop 进程之前先完成内存解锁校验。
     unlock_all_tdata_batches(&mut batches, passcode_vault, &cancel, on_unlock_started.as_ref())
         .await?;
 
@@ -966,7 +964,7 @@ async fn export_single_dialog<D: HistoryRpcDriver, M: MediaDownloadDriver + 'sta
         return Err(AppError::Cancelled);
     }
 
-    // Ensure self speaker is present if any outgoing messages exist.
+    // 若存在己方发出的消息，确保发言人映射表包含当前账号信息。
     speakers.entry(slot.user_id).or_insert_with(|| SpeakerInfo {
         user_id: slot.user_id,
         name: slot
@@ -1002,7 +1000,7 @@ async fn export_single_dialog<D: HistoryRpcDriver, M: MediaDownloadDriver + 'sta
 
     writer.write_dialog_bundle(layout, &bundle_data)?;
 
-    // Watermark Commit Rule: ONLY advance watermark after bundle write succeeds AND !cancel.is_cancelled().
+    // 水位线提交规则：仅在归档文件写入成功且任务未被取消时推进水位线。
     if !cancel.is_cancelled()
         && let (Some(max_msg_id), Some(max_ts)) =
             (history.max_exported_msg_id, history.max_exported_ts)

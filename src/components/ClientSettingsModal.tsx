@@ -49,7 +49,7 @@ export function ClientSettingsModal() {
       return;
     }
     if (proxyMode === "custom" && !customUrl.trim()) {
-      setErrorMsg("自定义代理模式必须填写代理 URL");
+      setErrorMsg("自定义代理模式必须填写代理地址");
       return;
     }
 

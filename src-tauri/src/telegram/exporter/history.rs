@@ -173,7 +173,7 @@ pub(super) async fn resolve_account_peers(
         .await?;
     }
 
-    // Last-resort ambient PeerRef for contacts/public peers not returned by iter_dialogs.
+    // 对未出现在 iter_dialogs 中的联系人或公开会话，尝试使用兜底 PeerRef 解析。
     for (bot_id, pid) in pending {
         resolved.insert(
             bot_id,
@@ -564,14 +564,14 @@ pub(super) async fn collect_dialog_history<D: HistoryRpcDriver>(
         }
 
         offset_id = oldest_id;
-        // CRITICAL: Reset `offset_date` to 0 after page 1 so same-second messages are never skipped.
+        // 关键逻辑：第 1 页之后必须将 `offset_date` 复位为 0，避免跳过同一秒内的多条消息。
         offset_date = 0;
     }
 
-    // Reverse descending RPC order into chronological ascending order (oldest -> newest).
+    // 将 RPC 返回的倒序消息翻转为按时间正序（从旧到新）。
     raw_collected.reverse();
 
-    // First pass: map raw messages -> CollectedMessage + in-range snippet index.
+    // 第一遍扫描：映射原始消息为 CollectedMessage，并建立窗口内回复摘要索引。
     let mut in_range_snippets: HashMap<i32, String> = HashMap::with_capacity(raw_collected.len());
     let mut collected: Vec<CollectedMessage> = Vec::with_capacity(raw_collected.len());
     let mut missing_reply_ids: Vec<i32> = Vec::new();
@@ -590,7 +590,7 @@ pub(super) async fn collect_dialog_history<D: HistoryRpcDriver>(
         collected.push(converted.item);
     }
 
-    // Filter out any missing_reply_ids that actually appeared later in the ascending pass.
+    // 剔除在后续正序遍历中已实际命中的回复目标 ID，仅回查窗口外引用。
     missing_reply_ids.retain(|id| !in_range_snippets.contains_key(id));
 
     let mut external_snippets: HashMap<i32, String> = HashMap::new();
@@ -619,7 +619,7 @@ pub(super) async fn collect_dialog_history<D: HistoryRpcDriver>(
                 tracing::warn!(
                     peer_id = dialog.peer_id,
                     error = %err,
-                    "failed to resolve out-of-range reply context batch; continuing without snippets"
+                    "批量回查窗口外被回复消息失败，将省略对应引用摘要并继续导出"
                 );
             }
         }

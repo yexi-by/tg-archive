@@ -29,7 +29,7 @@ pub enum MediaClass {
     NonDownloadable,
 }
 
-/// Evaluates whether a media attachment should be downloaded under `policy` and `max_file_size_mb`.
+/// 根据媒体策略 `policy` 与单文件体积上限 `max_file_size_mb` 判断是否下载该附件。
 pub fn should_download_media(
     policy: MediaPolicy,
     class: MediaClass,
@@ -361,7 +361,7 @@ where
                 _ = cancel_clone.cancelled() => return Err(AppError::Cancelled),
                 res = sem.acquire_owned() => match res {
                     Ok(p) => p,
-                    Err(_) => return Err(AppError::Internal("media semaphore closed".to_string())),
+                    Err(_) => return Err(AppError::Internal("媒体下载并发信号量已关闭".to_string())),
                 }
             };
             let _permit = permit;
@@ -464,7 +464,7 @@ where
                     }
                     Ok(Err(err)) => return Err(err),
                     Err(join_err) if !join_err.is_cancelled() => {
-                        return Err(AppError::Internal(format!("media task panicked: {join_err}")));
+                        return Err(AppError::Internal(format!("媒体下载子任务异常中止: {join_err}")));
                     }
                     Err(_) => {}
                 }

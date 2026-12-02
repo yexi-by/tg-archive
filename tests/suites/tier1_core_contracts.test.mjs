@@ -32,56 +32,56 @@ import {
 } from '../helpers/schema_validator.mjs';
 
 export const SUITE_CASES = Object.freeze([
-  // F1: Toolchain & Scaffolding
+  // F1：工具链与工程脚手架
   { id: 'T1-F1-01', tier: 1, feature: 'F1', description: 'mise.toml declares node=26 & pnpm=12; package.json has React 19, TS, Tailwind v4, virtualizer, Zustand, Tauri v2' },
   { id: 'T1-F1-02', tier: 1, feature: 'F1', description: 'src-tauri/Cargo.toml uses edition=2024, pinned grammers/hermes-tdata/rusqlite/sysinfo/windows/tauri, zero tdl' },
   { id: 'T1-F1-03', tier: 1, feature: 'F1', description: 'cargo test and cargo clippy --all-targets -- -D warnings pass in src-tauri' },
   { id: 'T1-F1-04', tier: 1, feature: 'F1', description: 'pnpm tsc --noEmit and pnpm build pass and emit dist/index.html' },
   { id: 'T1-F1-05', tier: 1, feature: 'F1', description: 'tauri.conf.json enforces minWidth>=1024, minHeight>=680; capabilities/default.json valid; cargo check passes' },
 
-  // F2: tdata to grammers-session 0.12 Bridge
+  // F2：tdata 到 grammers-session 0.12 会话桥接
   { id: 'T1-F2-01', tier: 1, feature: 'F2', description: 'tdata_bridge.rs uses api_id = 2040 and TDesktop::with_options, bypassing TDesktop::from_default' },
   { id: 'T1-F2-02', tier: 1, feature: 'F2', description: 'Cargo.toml uses grammers-session default-features=false; tdata_bridge builds MemorySession & SessionData' },
   { id: 'T1-F2-03', tier: 1, feature: 'F2', description: 'tdata_bridge maps (index, dc_id, user_id, auth_key_bytes) without persisting plaintext auth keys' },
   { id: 'T1-F2-04', tier: 1, feature: 'F2', description: 'cargo test tdata_bridge executes >=1 passing test for multi-slot account enumeration' },
   { id: 'T1-F2-05', tier: 1, feature: 'F2', description: 'models.rs ClientWithAccounts & AccountSlot match IPC schema without key fields' },
 
-  // F3: In-Memory Local Passcode Unlock
+  // F3：本地密码内存解锁与清零
   { id: 'T1-F3-01', tier: 1, feature: 'F3', description: 'error.rs & tdata_bridge.rs map ChecksumMismatch/DecryptionFailed to PasscodeRequired/InvalidPasscode' },
   { id: 'T1-F3-02', tier: 1, feature: 'F3', description: 'commands.rs exposes unlock_client_passcode & lock_client_passcode IPC commands' },
   { id: 'T1-F3-03', tier: 1, feature: 'F3', description: 'Cargo.toml uses zeroize; passcode/key buffers zeroized in memory without disk persistence' },
   { id: 'T1-F3-04', tier: 1, feature: 'F3', description: 'cargo test passcode executes >=1 passing test covering unlock/lock flow' },
   { id: 'T1-F3-05', tier: 1, feature: 'F3', description: 'PasscodeModal.tsx invokes unlock_client_passcode with R5-compliant neutral copy' },
 
-  // F4: Multi-Source Client Discovery
+  // F4：多来源客户端自动发现
   { id: 'T1-F4-01', tier: 1, feature: 'F4', description: 'discovery/scanner.rs uses sysinfo to enumerate running processes and extract -workdir args' },
   { id: 'T1-F4-02', tier: 1, feature: 'F4', description: 'discovery/scanner.rs covers %APPDATA%\\Telegram Desktop\\tdata, portable tdata\\key_datas, and scan roots' },
   { id: 'T1-F4-03', tier: 1, feature: 'F4', description: 'discovery/lnk.rs resolves .lnk shortcut target & launch arguments' },
   { id: 'T1-F4-04', tier: 1, feature: 'F4', description: 'discovery deduplicates by canonicalized tdata_path while preserving exe_path & launch_args' },
   { id: 'T1-F4-05', tier: 1, feature: 'F4', description: 'cargo test discovery passes >=1 test; commands.rs exposes scan_local_clients & add_scan_root' },
 
-  // F5: Per-Client Mutex & RAII Process Guard
+  // F5：按客户端隔离互斥锁与 RAII 进程守护
   { id: 'T1-F5-01', tier: 1, feature: 'F5', description: 'discovery/process_guard.rs serializes access via per-tdata_path tokio::sync::Mutex' },
   { id: 'T1-F5-02', tier: 1, feature: 'F5', description: 'Process guard targets only matching client PIDs without disrupting unrelated processes' },
   { id: 'T1-F5-03', tier: 1, feature: 'F5', description: 'Process guard issues WM_CLOSE, waits for process exit, and performs TCP drain wait' },
   { id: 'T1-F5-04', tier: 1, feature: 'F5', description: 'RAII ClientSessionLease relaunches client with original exe_path & launch_args on Drop' },
   { id: 'T1-F5-05', tier: 1, feature: 'F5', description: 'cargo test process_guard executes >=1 passing test' },
 
-  // F6: Windows System Proxy & SOCKS5 / HTTP CONNECT
+  // F6：Windows 系统代理与 SOCKS5 / HTTP CONNECT 中继
   { id: 'T1-F6-01', tier: 1, feature: 'F6', description: 'models.rs defines ProxyMode & ProxyConfig; commands.rs exposes update_client_settings' },
   { id: 'T1-F6-02', tier: 1, feature: 'F6', description: 'telegram/proxy.rs reads WinINet registry (ProxyEnable/ProxyServer/ProxyOverride/AutoConfigURL) + WinHTTP/env fallback' },
   { id: 'T1-F6-03', tier: 1, feature: 'F6', description: 'telegram/proxy.rs supports Direct/TUN and native socks5:// proxy transport' },
   { id: 'T1-F6-04', tier: 1, feature: 'F6', description: 'telegram/proxy.rs implements authenticated loopback SOCKS5-to-HTTP-CONNECT relay' },
   { id: 'T1-F6-05', tier: 1, feature: 'F6', description: 'cargo test proxy executes >=1 passing test' },
 
-  // F7: Live Sync, Chat Folders & Three-Stage Pruning
+  // F7：实时会话同步、分组文件夹与三阶段剪枝
   { id: 'T1-F7-01', tier: 1, feature: 'F7', description: 'telegram/active_filter.rs uses get_me() and GetDialogFilters (TextWithEntities + peer/flag rules)' },
   { id: 'T1-F7-02', tier: 1, feature: 'F7', description: 'models.rs & active_filter.rs cover all 5 ChatType variants' },
   { id: 'T1-F7-03', tier: 1, feature: 'F7', description: 'active_filter.rs implements three-stage pruning with GetHistory(offset_date = end_ts + 1, limit = 1)' },
   { id: 'T1-F7-04', tier: 1, feature: 'F7', description: 'commands.rs exposes sync_active_dialogs streaming SyncProgressEvent via Channel' },
   { id: 'T1-F7-05', tier: 1, feature: 'F7', description: 'cargo test active_filter executes >=1 passing test' },
 
-  // F8: Offline SQLite Cache & <100ms 5k Filtering
+  // F8：离线 SQLite 缓存与 5,000 会话 <100ms 检索
   { id: 'T1-F8-01', tier: 1, feature: 'F8', description: 'db/store.rs targets %LOCALAPPDATA%\\tg-archive\\app.db (rusqlite bundled) with indexed schema' },
   { id: 'T1-F8-02', tier: 1, feature: 'F8', description: 'db/store.rs & cargo test db:: verify client/account/dialog/watermark/run upsert & readback' },
   { id: 'T1-F8-03', tier: 1, feature: 'F8', description: '5,000-dialog keyword query completes in < 100 ms in Rust store and SQLite harness' },
@@ -106,7 +106,7 @@ function srcTauriDir() {
 }
 
 if (process.env.TG_ARCHIVE_E2E_LIST_ONLY !== '1') {
-  // ---------------- F1: Toolchain & Scaffolding ----------------
+  // ---------------- F1：工具链与工程脚手架 ----------------
   test('T1-F1-01 [F1] mise.toml & package.json toolchain and frontend dependencies', () => {
     const mise = readProductFile('mise.toml');
     assert.match(mise, /node\s*=\s*"26"/);
@@ -181,7 +181,7 @@ if (process.env.TG_ARCHIVE_E2E_LIST_ONLY !== '1') {
     assert.equal(check.status, 0, `cargo check failed:\n${check.stderr}`);
   });
 
-  // ---------------- F2: tdata to grammers-session 0.12 Bridge ----------------
+  // ---------------- F2：tdata 到 grammers-session 0.12 会话桥接 ----------------
   test('T1-F2-01 [F2] tdata_bridge.rs uses api_id = 2040 and TDesktop::with_options (never from_default)', () => {
     const bridge = readProductFile('src-tauri/src/telegram/tdata_bridge.rs');
     assert.match(bridge, /2040/);
@@ -227,7 +227,7 @@ if (process.env.TG_ARCHIVE_E2E_LIST_ONLY !== '1') {
     validateAccountSlot(dataset.accounts[0]);
   });
 
-  // ---------------- F3: In-Memory Local Passcode Unlock ----------------
+  // ---------------- F3：本地密码内存解锁与清零 ----------------
   test('T1-F3-01 [F3] error.rs & tdata_bridge.rs define PasscodeRequired & InvalidPasscode', () => {
     const err = readProductFile('src-tauri/src/error.rs');
     assert.match(err, /PasscodeRequired/);
@@ -262,7 +262,7 @@ if (process.env.TG_ARCHIVE_E2E_LIST_ONLY !== '1') {
     assertR5Neutral(modal, 'PasscodeModal.tsx');
   });
 
-  // ---------------- F4: Multi-Source Client Discovery ----------------
+  // ---------------- F4：多来源客户端自动发现 ----------------
   test('T1-F4-01 [F4] discovery/scanner.rs enumerates running processes with sysinfo & -workdir', () => {
     const scanner = readProductFile('src-tauri/src/discovery/scanner.rs');
     assert.match(scanner, /sysinfo/);
@@ -297,7 +297,7 @@ if (process.env.TG_ARCHIVE_E2E_LIST_ONLY !== '1') {
     assert(res.totalPassed >= 1);
   });
 
-  // ---------------- F5: Per-Client Mutex & RAII Process Guard ----------------
+  // ---------------- F5：按客户端隔离互斥锁与 RAII 进程守护 ----------------
   test('T1-F5-01 [F5] discovery/process_guard.rs implements per-tdata_path tokio::sync::Mutex', () => {
     const guard = readProductFile('src-tauri/src/discovery/process_guard.rs');
     assert.match(guard, /tokio::sync::Mutex/);
@@ -351,7 +351,7 @@ if (process.env.TG_ARCHIVE_E2E_LIST_ONLY !== '1') {
     assert(res.totalPassed >= 1);
   });
 
-  // ---------------- F6: Windows System Proxy & SOCKS5 / HTTP CONNECT ----------------
+  // ---------------- F6：Windows 系统代理与 SOCKS5 / HTTP CONNECT 中继 ----------------
   test('T1-F6-01 [F6] models.rs defines ProxyMode/ProxyConfig & commands.rs exposes update_client_settings', () => {
     const models = readProductFile('src-tauri/src/models.rs');
     assert.match(models, /pub enum ProxyMode/);
@@ -439,7 +439,7 @@ if (process.env.TG_ARCHIVE_E2E_LIST_ONLY !== '1') {
     assert(res.totalPassed >= 1);
   });
 
-  // ---------------- F7: Live Sync, Chat Folders & Three-Stage Pruning ----------------
+  // ---------------- F7：实时会话同步、分组文件夹与三阶段剪枝 ----------------
   test('T1-F7-01 [F7] telegram/active_filter.rs uses get_me() and GetDialogFilters (TextWithEntities)', () => {
     const af = readProductFile('src-tauri/src/telegram/active_filter.rs');
     assert.match(af, /get_me/);
@@ -488,7 +488,7 @@ if (process.env.TG_ARCHIVE_E2E_LIST_ONLY !== '1') {
     assert(res.totalPassed >= 1);
   });
 
-  // ---------------- F8: Offline SQLite Cache & <100ms 5k Filtering ----------------
+  // ---------------- F8：离线 SQLite 缓存与 5,000 会话 <100ms 检索 ----------------
   test('T1-F8-01 [F8] db/store.rs targets %LOCALAPPDATA%\\tg-archive\\app.db with indexed schema', () => {
     const store = readProductFile('src-tauri/src/db/store.rs');
     assert.match(store, /LOCALAPPDATA/);

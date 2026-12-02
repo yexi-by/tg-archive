@@ -226,7 +226,7 @@ fn run_probe(args: ProbeArgs) -> Result<serde_json::Value, String> {
         rel_path: None,
     };
 
-    // Intentionally supply unsorted timestamps so ExportBundleWriter sorts chronologically.
+    // 故意提供乱序时间戳，以验证 ExportBundleWriter 会按时间正序输出。
     let messages1 = vec![
         BundleMessage {
             msg_id: 102,

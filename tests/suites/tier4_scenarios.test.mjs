@@ -593,7 +593,7 @@ if (process.env.TG_ARCHIVE_E2E_LIST_ONLY !== '1') {
     runCargoTestFilter(srcTauriDir(), 'proxy');
     runCargoTestFilter(srcTauriDir(), 'exporter');
 
-    // Real tg_archive_lib integration probes (discovery, process guard isolation, HTTP CONNECT/SOCKS5 relay, <3s cancel relaunch)
+    // 真实 tg_archive_lib 集成探针（多源发现、进程守护隔离、HTTP CONNECT/SOCKS5 中继、<3s 取消重启）
     runCargoTestFilter(RUST_HARNESS_DIR, 't3_01_multi_client_discovery_dedup_store_and_mutex', {
       testTarget: 'e2e_scenario_probes',
     });
@@ -836,7 +836,7 @@ if (process.env.TG_ARCHIVE_E2E_LIST_ONLY !== '1') {
   });
 
   test('T4-S8 [F2-F14] Live read-only %APPDATA%\\Telegram Desktop\\tdata safety gate & post-test cleanup validator', async (t) => {
-    // Safety verification: assertNotRealTdataPath must block real tdata and allow synthetic paths
+    // 安全守卫校验：assertNotRealTdataPath 必须拦截真实 tdata 路径并放行合成测试路径
     const syntheticPath = path.join(TESTS_DIR, '.artifacts', 'synthetic_tdata_check');
     assertNotRealTdataPath(syntheticPath);
     if (process.env.APPDATA) {
@@ -844,13 +844,13 @@ if (process.env.TG_ARCHIVE_E2E_LIST_ONLY !== '1') {
       assert.throws(() => assertNotRealTdataPath(realTdata), /Safety violation/);
     }
 
-    // Verify read-only MTProto safety checklist in README.md
+    // 校验 README.md 中的只读 MTProto 安全清单
     const readme = readProductFile('README.md');
     for (const op of ['GetDialogs', 'GetDialogFilters', 'GetHistory', 'upload.getFile']) {
       assert(readme.includes(op), `README.md safety checklist must document read-only op ${op}`);
     }
 
-    // Verify read-only MTProto implementation & absence of write operations across telegram/*.rs
+    // 校验 telegram/*.rs 全为只读 MTProto 实现，不含任何写入接口调用
     const telegramDir = path.join(WORKSPACE_ROOT, 'src-tauri', 'src', 'telegram');
     assert(fs.existsSync(telegramDir), 'Missing src-tauri/src/telegram directory');
     const tgSources = fs
@@ -874,7 +874,7 @@ if (process.env.TG_ARCHIVE_E2E_LIST_ONLY !== '1') {
       assert(!tgSources.includes(forbiddenWrite), `Forbidden write MTProto call found: ${forbiddenWrite}`);
     }
 
-    // Verify no leftover live-export artifacts or temp dirs exist in tests/.artifacts
+    // 确认 tests/.artifacts 下无残留实网导出产物或临时目录
     if (fs.existsSync(ARTIFACTS_DIR)) {
       const leftover = fs.readdirSync(ARTIFACTS_DIR).filter((name) => name.includes('live'));
       assert.deepEqual(leftover, [], `Found uncleaned live artifacts: ${JSON.stringify(leftover)}`);
@@ -887,7 +887,7 @@ if (process.env.TG_ARCHIVE_E2E_LIST_ONLY !== '1') {
       return;
     }
 
-    // Live mode (opt-in only via TG_ARCHIVE_LIVE_TEST=1): execute all 5 read-only ACs via live_probe
+    // 实网模式（仅在显式设置 TG_ARCHIVE_LIVE_TEST=1 时启用）：通过 live_probe 执行全部 5 项只读验收
     const appData = process.env.APPDATA;
     assert(appData, 'APPDATA environment variable required for live test');
     const realTdata = path.join(appData, 'Telegram Desktop', 'tdata');
@@ -968,7 +968,7 @@ if (process.env.TG_ARCHIVE_E2E_LIST_ONLY !== '1') {
         assert.equal(summaryReport.ac5_cancelled_run_recorded, true, 'AC 5: cancelled ExportRunSummary required');
         assert.equal(summaryReport.key_datas_unchanged, true, 'key_datas must remain untouched');
 
-        // Validate live bundle schemas + Windows safe paths + zero secret fields WITHOUT assertR5Neutral and WITHOUT logging real chat/account text
+        // 校验实网导出包的 Schema、Windows 安全路径与零敏感字段（不对真实聊天文本执行 assertR5Neutral 且不打印真实内容）
         const bundleRoot = path.join(workDir, 'live_exports', summaryReport.ac4_bundle_dir_name);
         const summaryPath = path.join(bundleRoot, 'summary.json');
         assert.equal(fs.existsSync(summaryPath), true, 'AC 4: summary.json missing');

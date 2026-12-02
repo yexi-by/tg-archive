@@ -52,7 +52,7 @@ pub fn default_db_path() -> AppResult<PathBuf> {
     }
 
     Err(AppError::Internal(
-        "unable to resolve local application data directory".to_string(),
+        "无法定位本机应用数据目录".to_string(),
     ))
 }
 
@@ -100,7 +100,7 @@ impl Store {
     fn lock_conn(&self) -> AppResult<std::sync::MutexGuard<'_, Connection>> {
         self.conn
             .lock()
-            .map_err(|_| AppError::Internal("database mutex poisoned".to_string()))
+            .map_err(|_| AppError::Internal("本地数据库互斥锁处于异常状态".to_string()))
     }
 
     fn ensure_dialogs_probed_column_and_index(tx: &rusqlite::Transaction<'_>) -> AppResult<()> {
@@ -249,7 +249,7 @@ impl Store {
             tx.commit()?;
         } else if current_version != CURRENT_SCHEMA_VERSION {
             return Err(AppError::Internal(format!(
-                "unsupported database schema version: {current_version}"
+                "不支持的本地数据库结构版本: {current_version}"
             )));
         }
 
@@ -351,7 +351,7 @@ impl Store {
                             tracing::warn!(
                                 client_id = %id,
                                 error = %err,
-                                "unable to decrypt stored proxy credentials; clearing custom proxy URL"
+                                "无法解密已保存的代理凭据，已清空该客户端的自定义代理地址"
                             );
                             None
                         }
@@ -433,7 +433,7 @@ impl Store {
         )?;
 
         if affected == 0 {
-            return Err(AppError::NotFound(format!("client {client_id}")));
+            return Err(AppError::NotFound(format!("未找到客户端: {client_id}")));
         }
 
         Ok(())
@@ -463,8 +463,8 @@ impl Store {
             }
             tx.execute(&delete_sql, params_from_iter(delete_params))?;
 
-            // Temporarily shift surviving slot_index values out of positive range so
-            // reordering two slots within a client never violates UNIQUE(client_id, slot_index).
+            // 先将保留账号的 slot_index 临时移至负数区间，
+            // 避免同一客户端内调整账号槽位顺序时触发 UNIQUE(client_id, slot_index) 冲突。
             tx.execute(
                 "UPDATE accounts
                  SET slot_index = -(slot_index + 1000000)
@@ -526,7 +526,7 @@ impl Store {
         )?;
 
         if affected == 0 {
-            return Err(AppError::NotFound(format!("account {}", slot.id)));
+            return Err(AppError::NotFound(format!("未找到账号: {}", slot.id)));
         }
 
         Ok(())
@@ -935,7 +935,7 @@ impl Store {
         let trimmed = path.trim();
         if trimmed.is_empty() {
             return Err(AppError::InvalidInput(
-                "scan root path cannot be empty".to_string(),
+                "扫描根目录路径不能为空".to_string(),
             ));
         }
 
@@ -1126,7 +1126,7 @@ mod tests {
         };
         store.upsert_watermark(&wm).expect("seed watermark");
 
-        // Re-upserting the client and swapping account slots must not cascade-delete dialogs or watermarks.
+        // 重新写入客户端并交换账号槽位顺序时，不得级联删除已缓存会话或导出水位线。
         let mut updated_client = client;
         updated_client.display_name = "Desktop Updated".to_string();
         store
@@ -1187,7 +1187,7 @@ mod tests {
             .upsert_accounts("client_1", &[initial])
             .expect("seed account profile");
 
-        // Re-scan produces None for profile metadata fields.
+        // 仅读取 tdata 重新扫描时，用户资料元数据字段为空（None）。
         let rescan_none = AccountSlot {
             id: "acc_1".to_string(),
             client_id: "client_1".to_string(),
@@ -1211,7 +1211,7 @@ mod tests {
         assert_eq!(acc.phone_masked.as_deref(), Some("+1000***0001"));
         assert_eq!(acc.last_synced_at, Some(1_700_000_100));
 
-        // Explicit new profile values (e.g. from get_me) still update cached fields.
+        // 显式传入的新资料字段（例如来自 get_me）应正常覆盖更新缓存。
         let updated = AccountSlot {
             id: "acc_1".to_string(),
             client_id: "client_1".to_string(),
@@ -1261,7 +1261,7 @@ mod tests {
             })
             .expect("insert watermark");
 
-        // Monotonic upsert preserves higher message ID even if an older ID arrives.
+        // 单调递增更新策略：即使收到更旧的消息 ID，也保留更大的水位线。
         store
             .upsert_watermark(&ExportWatermark {
                 account_id: "acc_1".to_string(),
@@ -1497,7 +1497,7 @@ mod tests {
             .upsert_accounts("client_1", std::slice::from_ref(&acc))
             .expect("seed account");
 
-        // Live sync returns 0 dialogs, clears username, and updates last_synced_at.
+        // 实网同步返回 0 个会话时，应清空已移除的用户名并刷新 last_synced_at。
         store
             .replace_account_dialogs("acc_1", &[])
             .expect("replace with 0 dialogs");
@@ -1702,7 +1702,7 @@ mod tests {
         assert!(in_window.iter().any(|d| d.peer_id == 101));
         assert!(!in_window.iter().any(|d| d.peer_id == 103));
 
-        // Narrower sub-window after probed_ts must exclude peer 102 (newest <= end_ts was probed_ts).
+        // 晚于 probed_ts 的更窄时间子窗口必须排除 peer 102（小于等于 end_ts 的最新消息时间即为 probed_ts）。
         let narrower = store
             .query_dialogs(&DialogQueryFilter {
                 account_ids: vec!["acc_1".to_string()],
@@ -1713,7 +1713,7 @@ mod tests {
             .expect("query narrower range");
         assert!(narrower.is_empty());
 
-        // Single-second match on probed_ts includes peer 102 without mutating last_message_at.
+        // 单秒精确命中 probed_ts 时应包含 peer 102，且不篡改原有 last_message_at。
         let exact_probed = store
             .query_dialogs(&DialogQueryFilter {
                 account_ids: vec!["acc_1".to_string()],
@@ -1876,7 +1876,7 @@ mod tests {
         };
         store.upsert_clients(&[client]).expect("upsert client");
 
-        // Verify raw SQLite column & raw file bytes contain no plaintext credentials
+        // 验证 SQLite 原始字段与磁盘数据库文件字节中均不含明文凭据
         let raw_stored: Option<String> = store
             .lock_conn()
             .unwrap()
@@ -1900,7 +1900,7 @@ mod tests {
             );
         }
 
-        // Verify list_clients transparently decrypts for backend usage
+        // 验证 list_clients 可为后端连接透明解密还原代理凭据
         let loaded = store.list_clients().expect("list clients");
         assert_eq!(loaded.len(), 1);
         assert_eq!(

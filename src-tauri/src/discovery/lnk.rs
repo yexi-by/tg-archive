@@ -30,13 +30,13 @@ pub struct ParsedShortcut {
     pub relative_path: Option<PathBuf>,
 }
 
-/// Parses a Windows `.lnk` file using the pure-Rust `[MS-SHLLINK]` parser.
+/// 使用纯 Rust `[MS-SHLLINK]` 解析器解析 Windows `.lnk` 快捷方式文件。
 pub fn parse_lnk_file(path: &Path) -> AppResult<ParsedShortcut> {
     let data = fs::read(path)?;
     parse_lnk_bytes(&data, path.parent())
 }
 
-/// Parses raw `[MS-SHLLINK]` bytes without panicking or invoking COM.
+/// 解析原始 `[MS-SHLLINK]` 字节流，不依赖 COM 且不会发生 panic。
 pub fn parse_lnk_bytes(data: &[u8], lnk_dir: Option<&Path>) -> AppResult<ParsedShortcut> {
     parse_lnk_bytes_with_env(data, lnk_dir, &|key| std::env::var(key).ok())
 }
@@ -48,20 +48,20 @@ fn parse_lnk_bytes_with_env(
 ) -> AppResult<ParsedShortcut> {
     if data.len() < 76 {
         return Err(AppError::InvalidInput(
-            "shortcut file is shorter than 76-byte ShellLinkHeader".to_string(),
+            "快捷方式文件长度不足 76 字节的 ShellLinkHeader 头".to_string(),
         ));
     }
 
     let header_size = read_u32_le(data, 0)?;
     if header_size != SHELL_LINK_HEADER_SIZE {
         return Err(AppError::InvalidInput(format!(
-            "invalid ShellLinkHeader size: 0x{header_size:08x}"
+            "无效的 ShellLinkHeader 长度字段: 0x{header_size:08x}"
         )));
     }
 
     if data[4..20] != LINK_CLSID {
         return Err(AppError::InvalidInput(
-            "invalid ShellLinkHeader CLSID".to_string(),
+            "无效的 ShellLinkHeader CLSID 标识".to_string(),
         ));
     }
 
@@ -77,10 +77,10 @@ fn parse_lnk_bytes_with_env(
     let mut link_info_path: Option<String> = None;
     if link_flags & HAS_LINK_INFO != 0 {
         let link_info_size = usize::try_from(read_u32_le(data, pos)?)
-            .map_err(|_| AppError::InvalidInput("LinkInfo size overflow".to_string()))?;
+            .map_err(|_| AppError::InvalidInput("LinkInfo 段长度溢出".to_string()))?;
         if link_info_size < 28 {
             return Err(AppError::InvalidInput(format!(
-                "invalid LinkInfo size: {link_info_size}"
+                "无效的 LinkInfo 段长度: {link_info_size}"
             )));
         }
         let end = checked_advance(pos, link_info_size, data.len(), "LinkInfo")?;
@@ -162,7 +162,7 @@ fn parse_lnk_bytes_with_env(
     })
 }
 
-/// Splits a Windows command-line argument string following `CommandLineToArgvW` quoting rules.
+/// 按 Windows `CommandLineToArgvW` 引号与反斜杠转义规则拆分命令行参数字符串。
 pub fn split_windows_command_line(raw: &str) -> Vec<String> {
     let chars: Vec<char> = raw.chars().collect();
     let mut args = Vec::new();
@@ -195,7 +195,7 @@ pub fn split_windows_command_line(raw: &str) -> Vec<String> {
                         idx += slashes + 1;
                     } else {
                         idx += slashes;
-                        // Next char is '"'; let the quote handler toggle `in_quotes`.
+                        // 下一个字符是双引号 '"'，交由引号分支切换 `in_quotes` 状态。
                     }
                 } else {
                     for _ in 0..slashes {
@@ -227,14 +227,14 @@ pub fn split_windows_command_line(raw: &str) -> Vec<String> {
 
 fn parse_link_info(info: &[u8]) -> AppResult<Option<String>> {
     if info.len() < 28 {
-        return Err(AppError::InvalidInput("LinkInfo buffer too short".to_string()));
+        return Err(AppError::InvalidInput("LinkInfo 缓冲区长度不足".to_string()));
     }
 
     let header_size = usize::try_from(read_u32_le(info, 4)?)
-        .map_err(|_| AppError::InvalidInput("LinkInfoHeaderSize overflow".to_string()))?;
+        .map_err(|_| AppError::InvalidInput("LinkInfoHeaderSize 字段溢出".to_string()))?;
     if header_size < 28 || header_size > info.len() {
         return Err(AppError::InvalidInput(format!(
-            "invalid LinkInfoHeaderSize: {header_size}"
+            "无效的 LinkInfoHeaderSize: {header_size}"
         )));
     }
 
@@ -376,7 +376,7 @@ fn read_string_data(
     let byte_len = if is_unicode {
         char_count
             .checked_mul(2)
-            .ok_or_else(|| AppError::InvalidInput(format!("{label} length overflow")))?
+            .ok_or_else(|| AppError::InvalidInput(format!("{label} 段长度溢出")))?
     } else {
         char_count
     };
@@ -393,10 +393,10 @@ fn read_string_data(
 fn checked_advance(pos: usize, len: usize, total: usize, label: &str) -> AppResult<usize> {
     let next = pos
         .checked_add(len)
-        .ok_or_else(|| AppError::InvalidInput(format!("{label} offset overflow")))?;
+        .ok_or_else(|| AppError::InvalidInput(format!("{label} 段偏移量溢出")))?;
     if next > total {
         return Err(AppError::InvalidInput(format!(
-            "truncated {label} section in shortcut file"
+            "快捷方式文件中的 {label} 数据段被截断"
         )));
     }
     Ok(next)
@@ -405,14 +405,14 @@ fn checked_advance(pos: usize, len: usize, total: usize, label: &str) -> AppResu
 fn read_u16_le(data: &[u8], offset: usize) -> AppResult<u16> {
     let slice = data
         .get(offset..offset + 2)
-        .ok_or_else(|| AppError::InvalidInput("unexpected EOF reading u16".to_string()))?;
+        .ok_or_else(|| AppError::InvalidInput("读取 u16 时意外遇到文件结束".to_string()))?;
     Ok(u16::from_le_bytes([slice[0], slice[1]]))
 }
 
 fn read_u32_le(data: &[u8], offset: usize) -> AppResult<u32> {
     let slice = data
         .get(offset..offset + 4)
-        .ok_or_else(|| AppError::InvalidInput("unexpected EOF reading u32".to_string()))?;
+        .ok_or_else(|| AppError::InvalidInput("读取 u32 时意外遇到文件结束".to_string()))?;
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
@@ -690,7 +690,7 @@ mod tests {
             for block in self.extra_blocks {
                 out.extend_from_slice(&block);
             }
-            out.extend_from_slice(&0u32.to_le_bytes()); // TerminalBlock
+            out.extend_from_slice(&0u32.to_le_bytes()); // 终止块标记（TerminalBlock）
             out
         }
     }
@@ -766,7 +766,7 @@ mod tests {
             vec![r"--workdir=C:\Profiles\My Profile", "-tray"]
         );
 
-        // Non-UTF8 byte 0x80 (Euro sign in Windows-1252) must decode cleanly without panic.
+        // 非 UTF-8 字节 0x80（Windows-1252 欧元符号）应安全解码且不触发 panic。
         assert_eq!(decode_ansi_until_nul(&[0x41, 0x80, 0x42, 0x00]), "A\u{20AC}B");
     }
 
@@ -805,12 +805,12 @@ mod tests {
         bad_clsid[0..4].copy_from_slice(&SHELL_LINK_HEADER_SIZE.to_le_bytes());
         assert!(parse_lnk_bytes(&bad_clsid, None).is_err());
 
-        // Truncated StringData
+        // 截断的 StringData 测试用例
         let mut trunc = vec![0u8; 76];
         trunc[0..4].copy_from_slice(&SHELL_LINK_HEADER_SIZE.to_le_bytes());
         trunc[4..20].copy_from_slice(&LINK_CLSID);
         trunc[20..24].copy_from_slice(&(HAS_ARGUMENTS | IS_UNICODE).to_le_bytes());
-        trunc.extend_from_slice(&100u16.to_le_bytes()); // claims 100 chars, 0 bytes follow
+        trunc.extend_from_slice(&100u16.to_le_bytes()); // 声明 100 个字符但后续仅有 0 字节
         assert!(parse_lnk_bytes(&trunc, None).is_err());
     }
 
@@ -833,12 +833,12 @@ mod tests {
         info.extend_from_slice(&cnrl_off.to_le_bytes());
         info.extend_from_slice(&suffix_off.to_le_bytes());
 
-        // CommonNetworkRelativeLink
+        // 网络共享路径结构（CommonNetworkRelativeLink）
         info.extend_from_slice(&cnrl_size.to_le_bytes());
-        info.extend_from_slice(&0x0002u32.to_le_bytes()); // ValidNetType
-        info.extend_from_slice(&20u32.to_le_bytes()); // NetNameOffset
-        info.extend_from_slice(&0u32.to_le_bytes()); // DeviceNameOffset
-        info.extend_from_slice(&0x0002_0000u32.to_le_bytes()); // WNNC_NET_LANMAN
+        info.extend_from_slice(&0x0002u32.to_le_bytes()); // 有效网络类型标志（ValidNetType）
+        info.extend_from_slice(&20u32.to_le_bytes()); // 共享名偏移量（NetNameOffset）
+        info.extend_from_slice(&0u32.to_le_bytes()); // 设备名偏移量（DeviceNameOffset）
+        info.extend_from_slice(&0x0002_0000u32.to_le_bytes()); // 局域网网络类型（WNNC_NET_LANMAN）
         info.extend_from_slice(&net_name);
         info.extend_from_slice(&suffix);
 

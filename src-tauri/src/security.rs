@@ -8,7 +8,7 @@ pub const DPAPI_PROXY_PREFIX: &str = "dpapi:v1:";
 const DPAPI_ENTROPY: &[u8] = b"tg-archive-proxy-credentials-v1";
 const REDACTED_USERINFO: &str = "***";
 
-/// Returns `true` if a proxy URL embeds userinfo credentials (`scheme://user[:pass]@host`).
+/// 判断代理 URL 是否包含内嵌认证凭据（`scheme://user[:pass]@host`）。
 pub fn proxy_url_has_credentials(raw: &str) -> bool {
     let trimmed = raw.trim();
     let Some((_, rest)) = trimmed.split_once("://") else {
@@ -18,12 +18,12 @@ pub fn proxy_url_has_credentials(raw: &str) -> bool {
     authority.contains('@')
 }
 
-/// Protects a proxy URL for persistent SQLite storage.
+/// 对写入本地 SQLite 的代理 URL 进行持久化保护。
 ///
-/// URLs without embedded credentials are stored verbatim for transparent diagnostics.
-/// URLs with embedded credentials (`scheme://user:pass@host`) are encrypted with
-/// Windows DPAPI (`CryptProtectData`, `CRYPTPROTECT_UI_FORBIDDEN`) and prefixed
-/// with `dpapi:v1:` so plaintext proxy credentials never touch disk.
+/// 不含认证信息的 URL 按原样存储以便排查诊断；
+/// 含有认证凭据（`scheme://user:pass@host`）的 URL 会经 Windows DPAPI
+/// （`CryptProtectData`、`CRYPTPROTECT_UI_FORBIDDEN`）加密并附加 `dpapi:v1:` 前缀，
+/// 避免明文代理凭据落盘。
 pub fn protect_proxy_url_for_storage(raw: Option<&str>) -> AppResult<Option<String>> {
     let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
@@ -44,10 +44,9 @@ pub fn protect_proxy_url_for_storage(raw: Option<&str>) -> AppResult<Option<Stri
     )))
 }
 
-/// Restores a proxy URL loaded from SQLite storage for in-memory backend use.
+/// 还原从 SQLite 读取的代理 URL 供后端内存使用。
 ///
-/// Transparently decrypts `dpapi:v1:` blobs while remaining backwards-compatible
-/// with credential-free URLs and legacy records.
+/// 遇到 `dpapi:v1:` 密文封装时透明解密，同时向后兼容无凭据 URL 与历史记录。
 pub fn unprotect_proxy_url_from_storage(stored: Option<&str>) -> AppResult<Option<String>> {
     let Some(trimmed) = stored.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
@@ -58,19 +57,19 @@ pub fn unprotect_proxy_url_from_storage(stored: Option<&str>) -> AppResult<Optio
     };
 
     let ciphertext = BASE64_STANDARD.decode(encoded).map_err(|_| {
-        AppError::ProxyConfig("stored proxy credential envelope is malformed".to_string())
+        AppError::ProxyConfig("已保存的代理凭据密文格式损坏".to_string())
     })?;
     let mut plaintext = dpapi_unprotect(&ciphertext)?;
     let result = String::from_utf8(plaintext.clone()).map_err(|_| {
-        AppError::ProxyConfig("stored proxy credential is not valid UTF-8".to_string())
+        AppError::ProxyConfig("已保存的代理凭据不是有效的 UTF-8 文本".to_string())
     });
     plaintext.zeroize();
     result.map(Some)
 }
 
-/// Returns a UI/IPC-safe proxy URL where embedded credentials are replaced with `***@`.
+/// 生成供界面与 IPC 安全展示的脱敏代理 URL，将内嵌凭据替换为 `***@`。
 ///
-/// Credential-free URLs (e.g. `socks5://127.0.0.1:1080`) are preserved intact.
+/// 不含凭据的代理地址（如 `socks5://127.0.0.1:1080`）保持原样返回。
 pub fn redact_proxy_url_for_ui(raw: Option<&str>) -> Option<String> {
     let trimmed = raw.map(str::trim).filter(|s| !s.is_empty())?;
     if trimmed.starts_with(DPAPI_PROXY_PREFIX) {
@@ -92,8 +91,8 @@ fn redact_plain_proxy_url(trimmed: &str) -> Option<String> {
     Some(format!("{scheme}://{REDACTED_USERINFO}@{host_port}{suffix}"))
 }
 
-/// Returns `true` when `submitted` matches the UI-redacted placeholder of `existing_plain`,
-/// allowing settings updates to preserve existing DPAPI-protected credentials untouched.
+/// 判断用户提交的地址 `submitted` 是否与既有凭据 `existing_plain` 的脱敏占位串一致，
+/// 以便更新客户端设置时无感保留既有 DPAPI 加密凭据。
 pub fn is_redacted_proxy_placeholder(submitted: &str, existing_plain: Option<&str>) -> bool {
     let Some(existing) = existing_plain.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
@@ -113,7 +112,7 @@ fn dpapi_protect(plaintext: &[u8]) -> AppResult<Vec<u8>> {
 
     let input_blob = CRYPT_INTEGER_BLOB {
         cbData: u32::try_from(plaintext.len())
-            .map_err(|_| AppError::ProxyConfig("proxy credential too large".to_string()))?,
+            .map_err(|_| AppError::ProxyConfig("代理凭据长度超出限制".to_string()))?,
         pbData: plaintext.as_ptr().cast_mut(),
     };
     let entropy_blob = CRYPT_INTEGER_BLOB {
@@ -133,7 +132,7 @@ fn dpapi_protect(plaintext: &[u8]) -> AppResult<Vec<u8>> {
             &mut output_blob,
         )
     }
-    .map_err(|e| AppError::ProxyConfig(format!("Windows DPAPI encryption failed: {e}")))?;
+    .map_err(|e| AppError::ProxyConfig(format!("Windows DPAPI 加密代理凭据失败: {e}")))?;
 
     let bytes = if output_blob.pbData.is_null() || output_blob.cbData == 0 {
         Vec::new()
@@ -157,7 +156,7 @@ fn dpapi_unprotect(ciphertext: &[u8]) -> AppResult<Vec<u8>> {
 
     let input_blob = CRYPT_INTEGER_BLOB {
         cbData: u32::try_from(ciphertext.len())
-            .map_err(|_| AppError::ProxyConfig("encrypted proxy credential too large".to_string()))?,
+            .map_err(|_| AppError::ProxyConfig("加密后的代理凭据长度超出限制".to_string()))?,
         pbData: ciphertext.as_ptr().cast_mut(),
     };
     let entropy_blob = CRYPT_INTEGER_BLOB {
@@ -178,7 +177,7 @@ fn dpapi_unprotect(ciphertext: &[u8]) -> AppResult<Vec<u8>> {
         )
     }
     .map_err(|_| {
-        AppError::ProxyConfig("Windows DPAPI decryption failed for stored proxy credentials".to_string())
+        AppError::ProxyConfig("无法通过 Windows DPAPI 解密已保存的代理凭据".to_string())
     })?;
 
     if output_blob.pbData.is_null() || output_blob.cbData == 0 {
@@ -235,7 +234,7 @@ mod tests {
             assert!(!protected.contains("super_secret_pw"));
         }
 
-        // Idempotent when already protected
+        // 对已经加密封装的密文重复调用应保持幂等
         assert_eq!(
             protect_proxy_url_for_storage(Some(&protected)).expect("idempotent protect"),
             Some(protected.clone())

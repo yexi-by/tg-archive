@@ -208,7 +208,7 @@ fn scenario_s2_5k_multi_criteria_under_100ms() {
     let acc_ids = seed_clients(&store);
     let base_ts = seed_5k_dialogs(&store, &acc_ids);
 
-    // Combined multi-criteria filter: account + date range + multi-chat-type + folder + CJK/ASCII keyword
+    // 组合多条件筛选：账号 + 日期范围 + 多会话类型 + 分组文件夹 + 中英文关键词
     let filter = DialogQueryFilter {
         account_ids: vec!["acc_1001".to_string(), "acc_1002".to_string()],
         start_ts: Some(base_ts - 30 * 86_400),
@@ -231,7 +231,7 @@ fn scenario_s2_5k_multi_criteria_under_100ms() {
         "5k multi-criteria query took {elapsed_ms:.2} ms (must be < 100 ms)"
     );
 
-    // Broad multi-folder + CJK keyword query over 5k rows must also stay < 100 ms
+    // 5,000 条记录下的跨文件夹 + 中文关键词宽查询也必须小于 100 ms
     let cjk_filter = DialogQueryFilter {
         account_ids: vec![],
         start_ts: Some(base_ts - 90 * 86_400),
@@ -424,8 +424,8 @@ async fn t3_05_date_range_bounds_and_cache_persistence() {
         assert_eq!(probe_hit.last_message_at, end_ts + 3600);
     }
 
-    // Reopen from disk and verify [start_ts, end_ts] window keeps ProbeBoundary dialog visible
-    // WITHOUT manually mutating last_message_at, while single-second [exact_ts, exact_ts] keeps only 102.
+    // 从磁盘重新打开数据库，验证无需篡改 last_message_at 即可在 [start_ts, end_ts] 内保留边界探测会话，
+    // 且单秒窗口 [exact_ts, exact_ts] 仅命中会话 102。
     let reopened = Store::open(&db_path).expect("reopen store");
     let window_hits = reopened
         .query_dialogs(&DialogQueryFilter {
@@ -477,7 +477,7 @@ fn t3_09_watermark_monotonicity_and_run_history() {
         })
         .expect("upsert initial watermark");
 
-    // Attempt regression must keep MAX(250)
+    // 尝试写入更小水位线时应保持最大值 250
     store
         .upsert_watermark(&ExportWatermark {
             account_id: "acc_1001".to_string(),
@@ -495,7 +495,7 @@ fn t3_09_watermark_monotonicity_and_run_history() {
     assert_eq!(wm.last_exported_msg_id, 250);
     assert_eq!(wm.last_exported_ts, 1_764_547_100);
 
-    // Advance watermark
+    // 正常推进导出水位线
     store
         .upsert_watermark(&ExportWatermark {
             account_id: "acc_1001".to_string(),
@@ -512,7 +512,7 @@ fn t3_09_watermark_monotonicity_and_run_history() {
         .expect("watermark exists");
     assert_eq!(wm_next.last_exported_msg_id, 400);
 
-    // Insert export runs across completed / cancelled / failed
+    // 写入已完成、已取消与失败三种状态的导出运行记录
     let runs = [
         ExportRunSummary {
             run_id: "run_001".to_string(),
@@ -707,7 +707,7 @@ fn t4_s6_store_rejects_missing_client_and_keeps_zero_secrets() {
 }
 
 
-// ---------------- Integrated Tier 3 Pairwise Scenario Probes ----------------
+// ---------------- Tier 3 组合场景集成探针 ----------------
 
 const TDATA_MAGIC: [u8; 4] = *b"TDF$";
 
@@ -1039,7 +1039,7 @@ async fn t3_01_multi_client_discovery_dedup_store_and_mutex() {
     );
     write_synthetic_tdata(&tdata_b, "", &[(0, 1, 200_002_001, [0x33u8; 256])]);
 
-    // Supply canonical variants (mixed-case + forward slash + trailing slash + duplicate scan roots)
+    // 传入同路径的多种写法（混合大小写、正斜杠、尾斜杠与重复根目录）验证规范去重
     let workdir_variant = client_a_dir.to_string_lossy().replace('\\', "/");
     let tdata_a_trailing = PathBuf::from(format!("{}\\", tdata_a.to_string_lossy().to_uppercase()));
     let proc_a = DiscoveryProcessInfo {
@@ -1084,7 +1084,7 @@ async fn t3_01_multi_client_discovery_dedup_store_and_mutex() {
     assert_eq!(beta.accounts.len(), 1);
     assert_eq!(beta.running_pid, None);
 
-    // Persist discovered clients & accounts in Store and verify roundtrip + zero secrets
+    // 将发现的客户端与账号写入 Store 并验证读写一致性及零密钥泄露
     let db_path = tmp.path().join("app.db");
     {
         let store = Store::open(&db_path).expect("open store");
@@ -1101,7 +1101,7 @@ async fn t3_01_multi_client_discovery_dedup_store_and_mutex() {
     let total_accounts: usize = stored.iter().map(|c| c.accounts.len()).sum();
     assert_eq!(total_accounts, 3);
 
-    // Per-client mutex isolation + canonical path sharing in ProcessGuard::lock_for
+    // 验证 ProcessGuard::lock_for 的按客户端互斥隔离与规范路径共享
     let guard = ProcessGuard::new();
     let slash_variant = PathBuf::from(format!("{}/", tdata_a.to_string_lossy().replace('\\', "/")));
     let dot_variant = client_a_dir.join(".").join("tdata");
@@ -1162,7 +1162,7 @@ async fn t3_02_passcode_unlock_sync_guard_and_zeroization() {
         scan_roots: vec![tmp.path().to_path_buf()],
     };
 
-    // 1. Scan detects passcode-locked tdata without exposing accounts
+    // 1. 扫描识别本地密码锁定的 tdata 且不暴露账号槽位
     let locked_clients = scan_clients(&cfg, &vault, &[]).expect("scan locked tdata");
     assert_eq!(locked_clients.len(), 1);
     let locked_client = &locked_clients[0];
@@ -1197,7 +1197,7 @@ async fn t3_02_passcode_unlock_sync_guard_and_zeroization() {
         force_close_running: false,
     };
 
-    // 2. sync_client_active_dialogs fails fast with PasscodeRequired before touching ProcessGuard
+    // 2. 未解锁时 sync_client_active_dialogs 直接返回 PasscodeRequired，不触碰 ProcessGuard
     let err_locked = sync_client_active_dialogs(
         &store,
         locked_client,
@@ -1212,13 +1212,13 @@ async fn t3_02_passcode_unlock_sync_guard_and_zeroization() {
     assert!(matches!(err_locked, AppError::PasscodeRequired { .. }));
     assert_eq!(closer.wm_close_calls.load(Ordering::SeqCst), 0);
 
-    // 3. Wrong passcode returns InvalidPasscode without populating PasscodeVault
+    // 3. 错误密码返回 InvalidPasscode 且不写入 PasscodeVault
     let wrong_err = inspect_tdata(&locked_client.id, &tdata_dir, Some("wrong-pass-t302"))
         .expect_err("wrong passcode must return InvalidPasscode");
     assert!(matches!(wrong_err, AppError::InvalidPasscode { .. }));
     assert!(!vault.contains(&locked_client.id));
 
-    // 4. Valid passcode unlocks in PasscodeVault -> load_tdata_sessions & scan_clients succeed
+    // 4. 正确密码写入 PasscodeVault 后，load_tdata_sessions 与 scan_clients 均成功
     let inspection = inspect_tdata(&locked_client.id, &tdata_dir, Some(valid_pass))
         .expect("valid passcode must inspect tdata");
     assert!(matches!(
@@ -1252,7 +1252,7 @@ async fn t3_02_passcode_unlock_sync_guard_and_zeroization() {
     assert!(unlocked_clients[0].passcode_unlocked);
     assert_eq!(unlocked_clients[0].accounts.len(), 2);
 
-    // 5. lock_client_passcode zeroizes vault entry -> sync immediately returns PasscodeRequired again
+    // 5. lock_client_passcode 清零密码后，再次同步立即恢复 PasscodeRequired
     vault.remove_passcode(&locked_client.id);
     assert!(!vault.contains(&locked_client.id));
     assert!(vault.get_passcode(&locked_client.id).is_none());
@@ -1293,7 +1293,7 @@ async fn t3_03_workdir_process_guard_http_connect_and_raii_relaunch() {
     let tdata_dir = client_dir.join("tdata");
     write_synthetic_tdata(&tdata_dir, "", &[(0, 2, 100_001_001, [0x42u8; 256])]);
 
-    // 1. Start echo server + HTTP CONNECT proxy for the loopback relay test
+    // 1. 启动回显服务与 HTTP CONNECT 代理用于本地中继验证
     let echo_listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind echo listener");
@@ -1364,7 +1364,7 @@ async fn t3_03_workdir_process_guard_http_connect_and_raii_relaunch() {
         }
     });
 
-    // 2. Spawn a deterministic cmd.exe /D /Q /C ... -workdir <client_dir> child process
+    // 2. 启动带 `-workdir <client_dir>` 参数的确定性 cmd.exe 测试子进程
     let marker_ready = tmp.path().join("child_ready.txt");
     let stop_file = tmp.path().join("child_stop.txt");
     let relaunch_out = tmp.path().join("child_relaunched.txt");
@@ -1419,7 +1419,7 @@ async fn t3_03_workdir_process_guard_http_connect_and_raii_relaunch() {
     }
     assert!(detected, "SysinfoProcessInspector must resolve cmd.exe -workdir child");
 
-    // Also verify renamed executable resolution via -workdir
+    // 同时验证通过 -workdir 识别重命名可执行文件
     let renamed_proc = DiscoveryProcessInfo {
         pid: 99_991,
         name: "custom_tg_renamed.exe".to_string(),
@@ -1438,7 +1438,7 @@ async fn t3_03_workdir_process_guard_http_connect_and_raii_relaunch() {
         canonical_tdata_key(&tdata_dir)
     );
 
-    // 3. Acquire ProcessGuard lease -> closes child, tunnels HTTP CONNECT via loopback relay, drops lease -> RAII relaunch
+    // 3. 申请 ProcessGuard 租约 -> 优雅关闭子进程 -> 经回环中继隧道转发 -> 释放租约自动重启
     let targeted_closer = Arc::new(TargetedKillWindowCloser {
         target_pid: pid,
         stop_file: stop_file.clone(),
@@ -1478,7 +1478,7 @@ async fn t3_03_workdir_process_guard_http_connect_and_raii_relaunch() {
         assert!(!closer_check.is_pid_alive(pid));
         assert!(!relaunch_out.exists(), "must not relaunch before lease drops");
 
-        // Resolve Windows system proxy (http=...;https=...) -> loopback SOCKS5-to-HTTP-CONNECT relay
+        // 解析 Windows 系统代理（http=...;https=...）并建立本地 SOCKS5-to-HTTP-CONNECT 中继
         let reader = Arc::new(MockSystemProxyReader {
             wininet: Some(RawSystemProxySettings {
                 proxy_enable: true,
@@ -1543,7 +1543,7 @@ async fn t3_03_workdir_process_guard_http_connect_and_raii_relaunch() {
         assert!(connect_count.load(Ordering::SeqCst) >= 1);
     }
 
-    // 4. Verify RAII relaunch preserved -workdir on Drop(lease)
+    // 4. 验证释放租约触发 RAII 重启时完整保留了 -workdir 参数
     let relaunch_deadline = Instant::now() + Duration::from_secs(15);
     let mut relaunched_text = String::new();
     while Instant::now() < relaunch_deadline {
@@ -1646,7 +1646,7 @@ async fn t3_04_proxy_multiprotocol_relay_and_dialog_filters() {
 
     let cancel = CancellationToken::new();
 
-    // 1. Multi-protocol ProxyServer (`http=...;socks=...`) selects native socks5://
+    // 1. 多协议 ProxyServer（`http=...;socks=...`）优先选用原生 socks5://
     let multi_socks_reader = Arc::new(MockSystemProxyReader {
         wininet: Some(RawSystemProxySettings {
             proxy_enable: true,
@@ -1672,7 +1672,7 @@ async fn t3_04_proxy_multiprotocol_relay_and_dialog_filters() {
     );
     assert!(resolved_socks.relay_guard.is_none());
 
-    // 2. Multi-protocol HTTP/HTTPS (`http=...;https=...`) spawns authenticated loopback SOCKS5 relay
+    // 2. 多协议 HTTP/HTTPS（`http=...;https=...`）自动拉起带鉴权的本地 SOCKS5 中继
     let multi_http_reader = Arc::new(MockSystemProxyReader {
         wininet: Some(RawSystemProxySettings {
             proxy_enable: true,
@@ -1702,7 +1702,7 @@ async fn t3_04_proxy_multiprotocol_relay_and_dialog_filters() {
     let (userinfo, _) = rest.split_once('@').expect("userinfo");
     let (relay_user, relay_pass) = userinfo.split_once(':').expect("user:pass");
 
-    // Verify wrong credentials rejected and valid credentials tunnel end-to-end
+    // 验证错误凭据被拒绝、正确凭据端到端隧道连通
     {
         let mut bad = TcpStream::connect(relay_addr).await.expect("connect relay");
         bad.write_all(&[0x05, 0x01, 0x02]).await.expect("greet");
@@ -1749,7 +1749,7 @@ async fn t3_04_proxy_multiprotocol_relay_and_dialog_filters() {
         assert_eq!(&echoed, msg);
     }
 
-    // 3. Pair with GetDialogFilters FolderSpec + pruning + deduplication + Store folder query
+    // 3. 联调 GetDialogFilters 分组规则、三阶段剪枝、去重及 Store 分组检索
     let archive_filter = tl::enums::DialogFilter::Filter(tl::types::DialogFilter {
         contacts: false,
         non_contacts: false,
@@ -1806,7 +1806,7 @@ async fn t3_04_proxy_multiprotocol_relay_and_dialog_filters() {
             chat_type: ChatType::PrivateGroup,
             is_contact: false,
             is_bot: false,
-            is_muted: true, // Still included via explicit include_peers
+            is_muted: true, // 通过显式 include_peers 仍被纳入分组
             is_read: false,
             is_archived: false,
         },
@@ -1897,7 +1897,7 @@ async fn t3_07_multi_account_takeout_documents_and_images_limit() {
     use tg_archive_lib::telegram::tdata_bridge::PasscodeVault;
     use tokio_util::sync::CancellationToken;
 
-    // 1. Verify MediaPolicy::DocumentsAndImages + 25 MiB exact boundary
+    // 1. 验证 MediaPolicy::DocumentsAndImages 策略与 25 MiB 精确体积边界
     let max_mb = 25_u32;
     let limit_bytes = u64::from(max_mb) * 1024 * 1024;
     assert_eq!(
@@ -1921,7 +1921,7 @@ async fn t3_07_multi_account_takeout_documents_and_images_limit() {
         Err("policy_excluded")
     );
 
-    // 2. Verify multi-account target deduplication across client_alpha + client_beta
+    // 2. 验证跨 client_alpha 与 client_beta 的多账号目标去重
     let deduped_targets = deduplicate_export_targets(&[
         ExportTarget {
             account_id: "acc_1001".to_string(),
@@ -1938,7 +1938,7 @@ async fn t3_07_multi_account_takeout_documents_and_images_limit() {
     ]);
     assert_eq!(deduped_targets.len(), 2);
 
-    // 3. Emit multi-account bundle reflecting DocumentsAndImages + size limit skips
+    // 3. 生成多账号归档包，验证媒体策略与超限跳过记录
     let tmp = TempArtifactsDir::new("t307");
     let out_dir = tmp.path().join("bundle_t307");
     let config = BundleConfig {
@@ -2173,7 +2173,7 @@ async fn t3_07_multi_account_takeout_documents_and_images_limit() {
     assert_eq!(manifest1["attachments"][1]["status"], "skipped");
     assert_eq!(manifest1["attachments"][1]["reason"], "exceeds_max_file_size");
 
-    // 4. Also exercise export_batch multi-client/multi-account grouping & Store persistence
+    // 4. 同时验证 export_batch 跨客户端/多账号分组与 Store 持久化
     let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("ephemeral port");
     let closed_port = closed_listener.local_addr().expect("addr").port();
     drop(closed_listener);
@@ -2454,7 +2454,7 @@ async fn t3_12_proxy_disabled_direct_metadata_only_and_negative_tz() {
     use tg_archive_lib::telegram::proxy::{RawSystemProxySettings, resolve_proxy_with_reader};
     use tokio_util::sync::CancellationToken;
 
-    // 1. ProxyEnable=0 -> Direct/TUN mode (ignores ProxyServer)
+    // 1. ProxyEnable=0 时回退直连/TUN 模式（忽略 ProxyServer）
     let reader = Arc::new(MockSystemProxyReader {
         wininet: Some(RawSystemProxySettings {
             proxy_enable: false,
@@ -2478,7 +2478,7 @@ async fn t3_12_proxy_disabled_direct_metadata_only_and_negative_tz() {
     assert!(resolved.relay_guard.is_none());
     assert_eq!(resolved.effective_label, "direct");
 
-    // 2. MetadataOnly rejects all downloadable media classes
+    // 2. MetadataOnly 策略跳过全部可下载媒体类型
     for class in [
         MediaClass::Photo,
         MediaClass::ImageDocument,
@@ -2493,7 +2493,7 @@ async fn t3_12_proxy_disabled_direct_metadata_only_and_negative_tz() {
         );
     }
 
-    // 3. ExportBundleWriter with MediaPolicy::MetadataOnly + timezone_offset_minutes = -300 (UTC-05:00)
+    // 3. 验证 ExportBundleWriter 在 MetadataOnly 与负时区偏移 -300（UTC-05:00）下的输出
     let tmp = TempArtifactsDir::new("t312");
     let config = BundleConfig {
         run_id: "run_t312".to_string(),

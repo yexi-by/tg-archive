@@ -10,8 +10,8 @@ use crate::discovery::{normalize_display_path, sha256_bytes};
 use crate::error::{AppError, AppResult, sanitize_error_message};
 use crate::models::{AccountSlot, ChatType, DialogItem, ExportRunSummary, MediaPolicy};
 
-/// Maximum UTF-16 code units (and Unicode scalar chars) permitted for any
-/// generated export file path, staying safely below Windows `MAX_PATH` (260).
+/// 单个导出文件路径允许的最大 UTF-16 码元数（同时约束 Unicode 标量字符数），
+/// 稳妥低于 Windows `MAX_PATH`（260）上限。
 pub const MAX_SAFE_EXPORT_PATH_UNITS: usize = 239;
 const MIN_MEDIA_FILENAME_UNITS: usize = 20;
 const BUNDLE_SCHEMA_VERSION: u32 = 1;
@@ -349,7 +349,7 @@ impl ExportBundleWriter {
         let chat_budget = remaining_chat_budget.min(48);
         if chat_budget < 8 {
             return Err(AppError::InvalidInput(
-                "output_dir path is too long for Windows MAX_PATH (< 240 chars)".to_string(),
+                "导出目录路径过长，超出 Windows MAX_PATH 安全预算（需小于 240 字符）".to_string(),
             ));
         }
 
@@ -393,7 +393,7 @@ impl ExportBundleWriter {
         let media_max_units = MAX_SAFE_EXPORT_PATH_UNITS.saturating_sub(media_dir_units + 1);
         if media_max_units < MIN_MEDIA_FILENAME_UNITS {
             return Err(AppError::InvalidInput(
-                "output_dir path leaves insufficient room for media filenames (< 240 chars)"
+                "导出目录路径过长，剩余长度不足以安全存放媒体文件名（需小于 240 字符）"
                     .to_string(),
             ));
         }
@@ -619,13 +619,13 @@ impl ExportBundleWriter {
     }
 }
 
-/// Validates `timezone_offset_minutes` (`-1439..=1439`) and allocates `<ExportRoot>/tg-export_<range>_<ts>/`.
+/// 校验时区偏移 `timezone_offset_minutes`（`-1439..=1439`）并创建 `<导出根目录>/tg-export_<时间范围>_<时间戳>/`。
 pub fn allocate_bundle_run_layout(config: &BundleConfig) -> AppResult<BundleRunLayout> {
     if config.output_dir.as_os_str().is_empty()
         || config.output_dir.to_string_lossy().trim().is_empty()
     {
         return Err(AppError::InvalidInput(
-            "output_dir cannot be empty".to_string(),
+            "导出目录路径不能为空".to_string(),
         ));
     }
     validate_timezone_offset(config.timezone_offset_minutes)?;
@@ -633,7 +633,7 @@ pub fn allocate_bundle_run_layout(config: &BundleConfig) -> AppResult<BundleRunL
         && s > e
     {
         return Err(AppError::InvalidInput(format!(
-            "start_ts ({s}) cannot exceed end_ts ({e})"
+            "开始时间戳（{s}）不能晚于结束时间戳（{e}）"
         )));
     }
 
@@ -654,7 +654,7 @@ pub fn allocate_bundle_run_layout(config: &BundleConfig) -> AppResult<BundleRunL
         short_hash_hex(&format!("{}:{}", config.run_id, config.started_at), 8)
     );
 
-    // Minimum required room after bundle_root for `/a_123456/c_123456/media/` + MIN_MEDIA_FILENAME_UNITS
+    // 在 bundle_root 之后为 `/a_123456/c_123456/media/` 与最小媒体文件名预留的最低路径预算
     let min_dialog_tail = 1 + 8 + 1 + 8 + 1 + "media".len() + 1 + MIN_MEDIA_FILENAME_UNITS;
 
     let mut chosen_name = if root_units + 1 + utf16_len(&full_run_name) + min_dialog_tail
@@ -671,7 +671,7 @@ pub fn allocate_bundle_run_layout(config: &BundleConfig) -> AppResult<BundleRunL
         short_run_name
     } else {
         return Err(AppError::InvalidInput(
-            "output_dir path is too long for Windows MAX_PATH (< 240 chars)".to_string(),
+            "导出目录路径过长，超出 Windows MAX_PATH 安全预算（需小于 240 字符）".to_string(),
         ));
     };
 
@@ -701,7 +701,7 @@ pub fn allocate_bundle_run_layout(config: &BundleConfig) -> AppResult<BundleRunL
     })
 }
 
-/// Returns `true` if `name` (or its stem before the first `.`) is a Windows reserved device name.
+/// 判断文件名（或其首个 `.` 之前的主干名）是否为 Windows 保留设备名。
 pub fn is_windows_reserved_name(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ');
     if stem.is_empty() {
@@ -735,8 +735,7 @@ pub fn is_windows_reserved_name(name: &str) -> bool {
     )
 }
 
-/// Sanitizes an arbitrary string into a safe Windows path component bounded by
-/// `max_units` UTF-16 code units (and Unicode scalar chars).
+/// 将任意字符串清洗为合法的 Windows 路径片段，并严格限制在 `max_units` 个 UTF-16 码元以内。
 pub fn sanitize_windows_name(raw: &str, fallback: &str, max_units: usize) -> String {
     if max_units == 0 {
         return String::new();
@@ -778,9 +777,8 @@ pub fn sanitize_windows_name(raw: &str, fallback: &str, max_units: usize) -> Str
     clamp_component_with_hash(&base, &safe_fallback, &hash6, max_units)
 }
 
-/// Sanitizes a media filename while preserving its extension, isolating per-message
-/// collisions when `msg_id > 0`, checking Windows reserved stems, and guaranteeing
-/// uniqueness within `used_names` (case-insensitive) inside `max_units`.
+/// 清洗媒体文件名并尽可能保留扩展名：当 `msg_id > 0` 时按消息隔离重名，
+/// 规避 Windows 保留设备名，并在 `max_units` 长度预算内保证 `used_names` 大小写不敏感唯一。
 pub fn sanitize_media_filename(
     raw_name: Option<&str>,
     msg_id: i32,
@@ -809,7 +807,7 @@ pub fn sanitize_media_filename(
         format!("{msg_id}:{raw_str}")
     };
 
-    // Path A: preserve extension whenever `max_units >= ext_units + 2` (`stem_budget >= 2`).
+    // 路径 A：只要 `max_units >= ext_units + 2`（主干预算 >= 2），优先保留扩展名。
     if max_units >= ext_units + 2 {
         let stem_budget = max_units - ext_units;
         let combined_stem_raw = if msg_id > 0 {
@@ -852,8 +850,8 @@ pub fn sanitize_media_filename(
         }
     }
 
-    // Path B: `max_units <= ext_units + 1` (or Path A stem keyspace exhausted):
-    // disambiguate across full `max_units` without extension.
+    // 路径 B：当 `max_units <= ext_units + 1`（或路径 A 主干命名空间耗尽）时，
+    // 放弃扩展名并在完整 `max_units` 预算内消歧。
     let fallback_full = sanitize_windows_name(&raw_for_hash, "media", max_units);
     if used_names.insert(fallback_full.to_ascii_lowercase()) {
         return fallback_full;
@@ -900,7 +898,7 @@ pub fn format_timestamp_iso(ts: i64, offset_minutes: i32) -> String {
 fn validate_timezone_offset(offset_minutes: i32) -> AppResult<()> {
     if !(-1439..=1439).contains(&offset_minutes) {
         return Err(AppError::InvalidInput(format!(
-            "timezone_offset_minutes ({offset_minutes}) must be within -1439..=1439"
+            "时区偏移分钟数（{offset_minutes}）必须在 -1439..=1439 之间"
         )));
     }
     Ok(())
@@ -965,9 +963,8 @@ fn build_export_window(config: &BundleConfig) -> AppResult<BundleExportWindow> {
 
 const FILE_BUF_CAPACITY: usize = 64 * 1024;
 
-/// Writes a bundle file atomically using a short sibling temporary file and rename,
-/// ensuring crashes or I/O errors never leave half-written JSON/JSONL/Markdown files
-/// while staying strictly within Windows `MAX_PATH` budgets.
+/// 通过同目录短后缀临时文件与原子替换写入归档文件，
+/// 防止进程异常或磁盘错误留下半写入的 JSON/JSONL/Markdown 文件，同时严格遵守 Windows `MAX_PATH` 预算。
 fn write_file_atomic<F>(path: &Path, write_fn: F) -> AppResult<()>
 where
     F: FnOnce(&mut BufWriter<File>) -> AppResult<()>,
@@ -1389,19 +1386,19 @@ fn build_bounded_disamb_stem(
         Some(cand)
     };
 
-    // Tier 1: _{idx}_{hash4} with optional stem prefix
+    // 第 1 档：可选主干前缀 + _{idx}_{4位哈希}
     if let Some(s) = attach_prefix(&format!("_{idx_str}_{hash4}")) {
         return Some(s);
     }
 
-    // Tier 2: compact hash _{idx}_{hash_k} for k in 3..=1
+    // 第 2 档：紧凑哈希 _{idx}_{k位哈希}（k 从 3 递减至 1）
     for k in (1..=3).rev() {
         if let Some(s) = attach_prefix(&format!("_{idx_str}_{}", &hash4[..k])) {
             return Some(s);
         }
     }
 
-    // Tier 3: m{idx} or numeric {idx}
+    // 第 3 档：m{idx} 或纯数字 {idx}
     let m_tag = format!("m{idx_str}");
     if m_tag.len() <= budget && !is_windows_reserved_name(&format!("{m_tag}{ext_suffix}")) {
         return Some(m_tag);
@@ -1410,7 +1407,7 @@ fn build_bounded_disamb_stem(
         return Some(idx_str);
     }
 
-    // Tier 4: compact base36 counter
+    // 第 4 档：紧凑 36 进制计数后缀
     let b36 = encode_base36(idx);
     if b36.len() <= budget {
         if !is_windows_reserved_name(&format!("{b36}{ext_suffix}")) {
@@ -1581,7 +1578,7 @@ fn assert_safe_export_path(path: &Path) -> AppResult<()> {
     let chars = s.chars().count();
     if units > MAX_SAFE_EXPORT_PATH_UNITS || chars > MAX_SAFE_EXPORT_PATH_UNITS {
         return Err(AppError::InvalidInput(format!(
-            "export path exceeds safe Windows MAX_PATH limit (< 240 units): {units} units"
+            "导出文件路径超出 Windows MAX_PATH 安全上限（需小于 240 字符，当前 {units}）"
         )));
     }
     Ok(())
@@ -1664,7 +1661,7 @@ mod tests {
         let reserved_ext = sanitize_windows_name("lpt1.tar.gz", "item", 64);
         assert_eq!(reserved_ext, "_lpt1.tar.gz");
 
-        // Post-truncation uncovering reserved stem "CON" before '.'
+        // 截断后在 '.' 之前暴露出 Windows 保留设备名 "CON" 的边界场景
         let trunc_reserved = sanitize_windows_name("CON.very_long_extension_part_1234567890", "item", 16);
         assert!(!is_windows_reserved_name(&trunc_reserved));
         assert!(trunc_reserved.encode_utf16().count() <= 16);
@@ -1703,7 +1700,7 @@ mod tests {
     #[test]
     fn deep_output_dir_clamps_paths_below_240_utf16_units_and_rejects_impossible_roots() {
         let temp = TempDir::new().expect("temp dir");
-        // Build a nested output dir around ~140 chars so standard run_dir + dialog_dir + media must clamp cleanly.
+        // 构造约 140 字符的深层输出目录，验证 run_dir + dialog_dir + media 会按上限安全裁剪。
         let deep_dir = temp
             .path()
             .join("level_one_directory_name")
@@ -1758,7 +1755,7 @@ mod tests {
             );
         }
 
-        // Now test an impossibly deep path (> 210 chars) which must fail cleanly with InvalidInput.
+        // 再测试超过 210 字符的极端深路径，验证会直接返回 InvalidInput 而不是越界写入。
         let impossible_dir = temp
             .path()
             .join("a".repeat(55))
@@ -1848,7 +1845,7 @@ mod tests {
             let data = BundleDialogData {
                 account: acc.clone(),
                 dialog: dlg.clone(),
-                // Intentionally unsorted to verify ascending chronological sorting.
+                // 故意乱序输入，以验证输出按时间升序排列。
                 messages: vec![
                     BundleMessage {
                         msg_id: 20,
@@ -1993,7 +1990,7 @@ mod tests {
 
     #[test]
     fn sanitize_media_filename_enforces_tight_budgets_uniqueness_and_non_reserved() {
-        // Case 1: max_units = 12 with .xlsx and reserved stem collision
+        // 用例 1：max_units = 12，带 .xlsx 扩展名且触发保留设备名冲突
         let mut used_12 = HashSet::new();
         let mut outputs_12 = Vec::new();
         outputs_12.push(sanitize_media_filename(Some("con.xlsx"), 0, "bin", 12, &mut used_12));
@@ -2025,7 +2022,7 @@ mod tests {
             assert!(!name.ends_with(['.', ' ']), "bad trailing char: {name}");
         }
 
-        // Case 2: max_units = 20 with 16-char extension (.tar_long_ext123 -> ext_units = 17, stem_budget = 3)
+        // 用例 2：max_units = 20，带 16 字符长扩展名（ext_units = 17，主干预算 = 3）
         let mut used_20 = HashSet::new();
         let mut outputs_20 = Vec::new();
         for _ in 0..25 {
@@ -2046,7 +2043,7 @@ mod tests {
             assert!(!is_windows_reserved_name(name), "reserved name: {name}");
         }
 
-        // Case 3: max_units <= ext_units + 1 collisions (max_units = 5 with .xlsx)
+        // 用例 3：max_units <= ext_units + 1 时的重名消歧（max_units = 5，扩展名 .xlsx）
         let mut used_narrow = HashSet::new();
         let mut outputs_narrow = Vec::new();
         for _ in 0..20 {
@@ -2068,7 +2065,7 @@ mod tests {
             assert!(!is_windows_reserved_name(name), "reserved: {name}");
         }
 
-        // Case 4: max_units = 1..=3
+        // 用例 4：极短预算 max_units = 1..=3
         for budget in 1usize..=3 {
             let mut used_tiny = HashSet::new();
             let mut outs = Vec::new();
@@ -2167,7 +2164,7 @@ mod tests {
             assert!(!md.contains(bidi), "markdown leaked bidi {bidi:?}");
         }
 
-        // Bidi stripping in sanitize_windows_name and sanitize_media_filename
+        // 验证 sanitize_windows_name 与 sanitize_media_filename 对双向控制字符（Bidi）的清洗
         let win_clean = sanitize_windows_name("doc\u{202E}gpj.exe\u{2066}\u{2069}", "item", 64);
         assert!(!win_clean.chars().any(is_bidi_control));
         let mut used = HashSet::new();

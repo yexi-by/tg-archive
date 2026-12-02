@@ -239,9 +239,9 @@ export function stripRustCommentsAndTests(src) {
 }
 
 /**
- * Reads either a single Rust source file (e.g. `src-tauri/src/models.rs`)
- * or a multi-file Rust module directory (e.g. `src-tauri/src/telegram/exporter`),
- * concatenating all non-test `.rs` files deterministically.
+ * 读取单个 Rust 源文件（例如 `src-tauri/src/models.rs`）
+ * 或多文件 Rust 模块目录（例如 `src-tauri/src/telegram/exporter`），
+ * 按稳定顺序拼接所有非测试 `.rs` 源码内容。
  */
 export function readRustModuleSource(relPath) {
   const full = path.join(WORKSPACE_ROOT, relPath);

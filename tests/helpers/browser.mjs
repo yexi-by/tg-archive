@@ -51,7 +51,7 @@ export async function resolvePlaywrightCore() {
   try {
     return await import('playwright-core');
   } catch {
-    // Continue searching dynamic host global paths
+    // 继续搜索宿主全局安装路径
   }
 
   const nodeModulesRoots = [
@@ -155,12 +155,12 @@ export async function launchBrowserSession({
       try {
         await context.close();
       } catch {
-        // Ignore close errors
+        // 忽略关闭阶段异常
       }
       try {
         await browser.close();
       } catch {
-        // Ignore close errors
+        // 忽略关闭阶段异常
       }
     };
 

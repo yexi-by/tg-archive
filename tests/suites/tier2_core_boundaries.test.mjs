@@ -13,56 +13,56 @@ import {
 import { validateDialogQueryFilter } from '../helpers/schema_validator.mjs';
 
 export const SUITE_CASES = Object.freeze([
-  // F1: Toolchain & Scaffolding Boundaries
+  // F1：工具链与脚手架边界条件
   { id: 'T2-F1-01', tier: 2, feature: 'F1', description: 'Zero tdl crates or binaries in Cargo.toml and Cargo.lock (if present)' },
   { id: 'T2-F1-02', tier: 2, feature: 'F1', description: 'cargo clippy --all-targets -- -D warnings enforces zero Rust Edition 2024 lints' },
   { id: 'T2-F1-03', tier: 2, feature: 'F1', description: 'tsconfig.json enforces strict=true and tsc --noEmit passes with zero errors' },
   { id: 'T2-F1-04', tier: 2, feature: 'F1', description: 'tauri.conf.json sets minWidth>=1024, minHeight>=680, and neutral non-empty window title' },
   { id: 'T2-F1-05', tier: 2, feature: 'F1', description: 'Cargo.toml preserves grammers-session default-features=false and rusqlite bundled feature' },
 
-  // F2: tdata Bridge Boundaries
+  // F2：tdata 桥接边界条件
   { id: 'T2-F2-01', tier: 2, feature: 'F2', description: 'Corrupt or truncated key_datas returns structured UiError without panic (cargo test tdata_bridge)' },
   { id: 'T2-F2-02', tier: 2, feature: 'F2', description: 'Unsupported DC ID returns structured error without unwrap() panic' },
   { id: 'T2-F2-03', tier: 2, feature: 'F2', description: 'Zero-account tdata directory maps cleanly to NoAccounts or empty slot list without crash' },
   { id: 'T2-F2-04', tier: 2, feature: 'F2', description: 'Missing tdata directory returns KeyFileNotFound / NotFound UiError cleanly' },
   { id: 'T2-F2-05', tier: 2, feature: 'F2', description: 'Non-UTF8 / CJK / space-containing tdata paths handled cleanly via PathBuf/Path' },
 
-  // F3: Local Passcode Boundaries
+  // F3：本地密码边界条件
   { id: 'T2-F3-01', tier: 2, feature: 'F3', description: 'Empty passcode "" rejected cleanly without panic (cargo test passcode)' },
   { id: 'T2-F3-02', tier: 2, feature: 'F3', description: 'Wrong passcode maps to InvalidPasscode without crash or permanent lockout' },
   { id: 'T2-F3-03', tier: 2, feature: 'F3', description: 'Repeated failed unlock attempts stay purely in memory' },
   { id: 'T2-F3-04', tier: 2, feature: 'F3', description: 'Unlocking a non-passcode-protected client is idempotent and safe' },
   { id: 'T2-F3-05', tier: 2, feature: 'F3', description: 'Static & DB schema audit confirms zero passcode/auth_key persistence in db/store.rs and models.rs' },
 
-  // F4: Discovery Boundaries
+  // F4：客户端发现边界条件
   { id: 'T2-F4-01', tier: 2, feature: 'F4', description: 'Renamed executable with -workdir argument discovered accurately (cargo test discovery)' },
   { id: 'T2-F4-02', tier: 2, feature: 'F4', description: 'Broken or malformed .lnk shortcut skipped gracefully without aborting scan' },
   { id: 'T2-F4-03', tier: 2, feature: 'F4', description: 'Recursive directory scan enforces depth <= 3 cap and avoids symlink loops' },
   { id: 'T2-F4-04', tier: 2, feature: 'F4', description: 'Duplicate discovery sources targeting same canonical tdata path deduplicate to 1 client' },
   { id: 'T2-F4-05', tier: 2, feature: 'F4', description: 'Non-existent add_scan_root path returns clean error without crash' },
 
-  // F5: Process Guard Boundaries
+  // F5：进程守护边界条件
   { id: 'T2-F5-01', tier: 2, feature: 'F5', description: 'Unrelated running PID / second client stays untouched during target lease (cargo test process_guard)' },
   { id: 'T2-F5-02', tier: 2, feature: 'F5', description: 'Hung process timeout fallback after WM_CLOSE handled cleanly' },
   { id: 'T2-F5-03', tier: 2, feature: 'F5', description: 'Missing exe_path (None) skips relaunch gracefully without panic' },
   { id: 'T2-F5-04', tier: 2, feature: 'F5', description: 'Concurrent per-client mutex acquisitions serialize cleanly across tasks' },
   { id: 'T2-F5-05', tier: 2, feature: 'F5', description: 'Client exiting externally before ClientSessionLease drop cleans up cleanly' },
 
-  // F6: Proxy & Relay Boundaries
+  // F6：代理与本地中继边界条件
   { id: 'T2-F6-01', tier: 2, feature: 'F6', description: 'ProxyEnable = 0 ignores stale ProxyServer and falls back to Direct (cargo test proxy)' },
   { id: 'T2-F6-02', tier: 2, feature: 'F6', description: 'Bare host:port ProxyServer normalized to HTTP CONNECT relay' },
   { id: 'T2-F6-03', tier: 2, feature: 'F6', description: 'Multi-protocol ProxyServer (http=...;socks=...) parsed accurately' },
   { id: 'T2-F6-04', tier: 2, feature: 'F6', description: 'ProxyOverride (<local>;127.0.0.1) bypasses proxy for local addresses' },
   { id: 'T2-F6-05', tier: 2, feature: 'F6', description: 'Invalid custom proxy URL rejected with clear ProxyConfig / UiError' },
 
-  // F7: Live Sync & Three-Stage Pruning Boundaries
+  // F7：实时同步与三阶段剪枝边界条件
   { id: 'T2-F7-01', tier: 2, feature: 'F7', description: 'start_ts > end_ts date range rejected cleanly with InvalidInput / UiError (cargo test active_filter)' },
   { id: 'T2-F7-02', tier: 2, feature: 'F7', description: 'Single-second boundary start_ts == end_ts includes exact-timestamp dialog' },
   { id: 'T2-F7-03', tier: 2, feature: 'F7', description: 'Empty folder list and Unicode/emoji TextWithEntities titles handled safely' },
   { id: 'T2-F7-04', tier: 2, feature: 'F7', description: 'Dialog with last_message_at == 0 handled without underflow or panic' },
   { id: 'T2-F7-05', tier: 2, feature: 'F7', description: 'Dialog with GetDialogs date > end_ts triggers GetHistory(offset_date = end_ts + 1, limit = 1) probe' },
 
-  // F8: SQLite Cache & Query Boundaries
+  // F8：SQLite 缓存与查询边界条件
   { id: 'T2-F8-01', tier: 2, feature: 'F8', description: 'Empty app.db query returns [] cleanly (cargo test db::)' },
   { id: 'T2-F8-02', tier: 2, feature: 'F8', description: 'Keyword containing %, _, \\, quotes is SQL-injection-safe & escaped properly' },
   { id: 'T2-F8-03', tier: 2, feature: 'F8', description: 'Unicode/CJK keyword query over 5,000+ rows executes in < 100 ms' },
@@ -93,7 +93,7 @@ function stripRustCommentsAndTests(src) {
 }
 
 if (process.env.TG_ARCHIVE_E2E_LIST_ONLY !== '1') {
-  // ---------------- F1 Boundaries ----------------
+  // ---------------- F1 边界验证 ----------------
   test('T2-F1-01 [F1] Zero tdl crates or binaries in Cargo.toml and Cargo.lock', () => {
     const cargo = readProductFile('src-tauri/Cargo.toml');
     assert.doesNotMatch(cargo, /\btdl\b/i);
@@ -134,7 +134,7 @@ if (process.env.TG_ARCHIVE_E2E_LIST_ONLY !== '1') {
     assert.match(cargo, /rusqlite\s*=\s*\{[^}]*features\s*=\s*\[[^\]]*"bundled"/);
   });
 
-  // ---------------- F2 Boundaries ----------------
+  // ---------------- F2 边界验证 ----------------
   test('T2-F2-01 [F2] Corrupt/truncated key_datas handled via UiError without panic', () => {
     const res = runCargoTestFilter(srcTauriDir(), 'handles_missing_and_corrupted_key_datas');
     assert.equal(res.totalPassed, 1);
@@ -169,7 +169,7 @@ if (process.env.TG_ARCHIVE_E2E_LIST_ONLY !== '1') {
     assert.equal(probe.totalPassed, 1);
   });
 
-  // ---------------- F3 Boundaries ----------------
+  // ---------------- F3 边界验证 ----------------
   test('T2-F3-01 [F3] Empty passcode "" rejected cleanly without panic', () => {
     const unitRes = runCargoTestFilter(
       srcTauriDir(),
@@ -233,7 +233,7 @@ if (process.env.TG_ARCHIVE_E2E_LIST_ONLY !== '1') {
     }
   });
 
-  // ---------------- F4 Boundaries ----------------
+  // ---------------- F4 边界验证 ----------------
   test('T2-F4-01 [F4] Renamed executable with -workdir discovered accurately', () => {
     const res = runCargoTestFilter(
       srcTauriDir(),
@@ -286,7 +286,7 @@ if (process.env.TG_ARCHIVE_E2E_LIST_ONLY !== '1') {
     assert.equal(res.totalPassed, 1);
   });
 
-  // ---------------- F5 Boundaries ----------------
+  // ---------------- F5 边界验证 ----------------
   test('T2-F5-01 [F5] Unrelated running PID / second client untouched during target lease', async () => {
     const res = runCargoTestFilter(srcTauriDir(), 'process_guard');
     assert(res.totalPassed >= 1);
@@ -338,7 +338,7 @@ if (process.env.TG_ARCHIVE_E2E_LIST_ONLY !== '1') {
     assert.equal(probe.totalPassed, 1);
   });
 
-  // ---------------- F6 Boundaries ----------------
+  // ---------------- F6 边界验证 ----------------
   test('T2-F6-01 [F6] ProxyEnable=0 ignores stale ProxyServer & uses Direct', () => {
     const res = runCargoTestFilter(srcTauriDir(), 'proxy');
     assert(res.totalPassed >= 1);
@@ -394,7 +394,7 @@ if (process.env.TG_ARCHIVE_E2E_LIST_ONLY !== '1') {
     assert.equal(probe.totalPassed, 1);
   });
 
-  // ---------------- F7 Boundaries ----------------
+  // ---------------- F7 边界验证 ----------------
   test('T2-F7-01 [F7] start_ts > end_ts rejected cleanly with InvalidInput / UiError', () => {
     assert.throws(
       () =>
@@ -453,7 +453,7 @@ if (process.env.TG_ARCHIVE_E2E_LIST_ONLY !== '1') {
     assert.equal(harnessProbe.totalPassed, 1);
   });
 
-  // ---------------- F8 Boundaries ----------------
+  // ---------------- F8 边界验证 ----------------
   test('T2-F8-01 [F8] Empty app.db query returns [] cleanly (cargo test db::)', () => {
     const res = runCargoTestFilter(srcTauriDir(), 'db::');
     assert(res.totalPassed >= 3);

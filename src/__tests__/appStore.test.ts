@@ -122,12 +122,12 @@ function resetStore() {
   });
 }
 
-describe("preferences & format helpers", () => {
+describe("本地偏好持久化与格式化工具", () => {
   beforeEach(() => {
     window.localStorage.clear();
   });
 
-  it("persists valid UI preferences and gracefully recovers from corrupt JSON", () => {
+  it("正常持久化有效界面偏好，并在存储 JSON 损坏时安全回退默认值", () => {
     saveUiPreferences({
       themeMode: "dark",
       exportOutputDir: "D:\\exports",
@@ -151,7 +151,7 @@ describe("preferences & format helpers", () => {
     expect(fallback.maxFileSizeMb).toBe(50);
   });
 
-  it("formats durations and resolves custom date ranges accurately", () => {
+  it("准确格式化耗时并解析自定义日期区间", () => {
     expect(formatDuration(100, 145)).toBe("45 秒");
     expect(formatDuration(100, 225)).toBe("2 分 5 秒");
     expect(formatDuration(100, 220)).toBe("2 分");
@@ -164,13 +164,13 @@ describe("preferences & format helpers", () => {
   });
 });
 
-describe("appStore state transitions and bug regressions", () => {
+describe("appStore 状态流转与回归防护", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     resetStore();
   });
 
-  it("clears pendingRetryAction when cancelling PasscodeModal and never cross-triggers another client", async () => {
+  it("关闭密码弹窗时清空待重试动作，且不会跨客户端误触发同步", async () => {
     const clientA = sampleClient("client_a", "client_a:10001", true);
     const clientB = sampleClient("client_b", "client_b:20002", true);
     useAppStore.setState({ clients: [clientA, clientB] });
@@ -187,13 +187,13 @@ describe("appStore state transitions and bug regressions", () => {
     expect(useAppStore.getState().pendingRetryClientId).toBe("client_a");
     expect(useAppStore.getState().pendingRetryAction).not.toBeNull();
 
-    // Cancelling modal must discard pendingRetryAction for client_a
+    // 取消密码弹窗必须清空 client_a 的待重试回调
     useAppStore.getState().openPasscodeModal(null);
     expect(useAppStore.getState().passcodeClientId).toBeNull();
     expect(useAppStore.getState().pendingRetryAction).toBeNull();
     expect(useAppStore.getState().pendingRetryClientId).toBeNull();
 
-    // Unlocking client_b afterwards must NOT invoke syncActiveDialogs for client_a
+    // 随后解锁 client_b 时不应误触发 client_a 的 syncActiveDialogs
     useAppStore.getState().applyUnlockedClient({
       ...clientB,
       passcode_unlocked: true,
@@ -201,7 +201,7 @@ describe("appStore state transitions and bug regressions", () => {
     expect(mockTauri.syncActiveDialogs).toHaveBeenCalledTimes(1);
   });
 
-  it("prevents export during active sync and clears exportLiveStats on non-cancel export errors", async () => {
+  it("同步期间禁止发起导出，并在非取消类导出报错时清理实时统计状态", async () => {
     const dlg = sampleDialog("client_a:10001", 9001, "项目讨论群");
     useAppStore.setState({
       syncing: true,
@@ -220,12 +220,12 @@ describe("appStore state transitions and bug regressions", () => {
     expect(useAppStore.getState().bannerError?.code).toBe("invalid_input");
     expect(useAppStore.getState().exportLiveStats).toBeNull();
 
-    // Now test non-cancel export error clears exportLiveStats cleanly
+    // 进一步验证非取消类导出错误会清空 exportLiveStats
     useAppStore.setState({ syncing: false, syncingClientId: null, bannerError: null });
     mockTauri.startExportTask.mockRejectedValueOnce({
       code: "telegram_error",
       message: "Telegram 网络通信异常",
-      detail: "connection reset",
+      detail: "连接被对端重置",
       retryable: true,
     });
 
@@ -235,32 +235,32 @@ describe("appStore state transitions and bug regressions", () => {
     expect(useAppStore.getState().bannerError?.code).toBe("telegram_error");
   });
 
-  it("resets cancelling flags cleanly if cancelActiveTask throws", async () => {
-    mockTauri.cancelActiveTask.mockRejectedValueOnce(new Error("ipc offline"));
+  it("cancelActiveTask 抛错时正确复位取消中状态标记", async () => {
+    mockTauri.cancelActiveTask.mockRejectedValueOnce(new Error("桌面运行时未连接"));
     useAppStore.setState({ exporting: true });
     await useAppStore.getState().cancelExport();
     expect(useAppStore.getState().cancelling).toBe(false);
-    expect(useAppStore.getState().bannerError?.message).toBe("ipc offline");
+    expect(useAppStore.getState().bannerError?.message).toBe("桌面运行时未连接");
 
-    mockTauri.cancelActiveTask.mockRejectedValueOnce(new Error("ipc offline sync"));
+    mockTauri.cancelActiveTask.mockRejectedValueOnce(new Error("取消同步调用失败"));
     useAppStore.setState({ exporting: false, syncing: true, syncingClientId: "client_a" });
     await useAppStore.getState().cancelSync();
     expect(useAppStore.getState().cancellingSync).toBe(false);
-    expect(useAppStore.getState().bannerError?.message).toBe("ipc offline sync");
+    expect(useAppStore.getState().bannerError?.message).toBe("取消同步调用失败");
   });
 
-  it("reports openPath failures via bannerError instead of unhandled rejections", async () => {
+  it("openPath 调用失败时写入横幅错误而非产生未捕获 Promise 异常", async () => {
     mockTauri.openPathInExplorer.mockRejectedValueOnce({
       code: "not_found",
       message: "未找到目标记录或路径",
-      detail: "missing dir",
+      detail: "目录不存在",
       retryable: false,
     });
     await useAppStore.getState().openPath("D:\\does_not_exist");
     expect(useAppStore.getState().bannerError?.code).toBe("not_found");
   });
 
-  it("prunes stale account filters and selected targets on rescan", async () => {
+  it("重新扫描客户端后自动裁剪已失效的账号筛选与目标勾选", async () => {
     const c1 = sampleClient("client_a", "client_a:10001");
     useAppStore.setState({
       clients: [c1],
@@ -277,7 +277,7 @@ describe("appStore state transitions and bug regressions", () => {
     expect(Object.keys(useAppStore.getState().selectedTargets)).toEqual(["client_a:10001:10"]);
   });
 
-  it("ignores out-of-order refreshDialogs responses using sequence guards", async () => {
+  it("通过请求序号守卫忽略乱序返回的 refreshDialogs 旧结果", async () => {
     let resolveFirst!: (val: DialogItem[]) => void;
     let resolveSecond!: (val: DialogItem[]) => void;
     const firstPromise = new Promise<DialogItem[]>((r) => {

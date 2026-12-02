@@ -39,9 +39,9 @@ export function assertM5UiReady() {
 }
 
 /**
- * Builds the frontend bundle, serves it on an ephemeral localhost Vite preview port,
- * launches a headless browser session with strict Tauri IPC mocks injected, and
- * tears everything down cleanly in `finally`.
+ * 构建前端产物并在本地随机端口启动 Vite 预览服务，
+ * 注入严格 Tauri IPC Mock 后拉起无头浏览器会话，
+ * 最后在 `finally` 中完整回收浏览器与预览进程。
  */
 export async function withBuiltViteApp(
   { viewport = { width: 1440, height: 900 }, colorScheme = 'light', mockState = {} },
