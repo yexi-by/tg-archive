@@ -2,6 +2,8 @@
 
 `tg-archive` 是一款基于 Rust（Edition 2024）、Tauri v2、React 19、TypeScript 与 Tailwind CSS v4 构建的跨客户端、多账号 Telegram Desktop 本地归档与批量导出桌面工具。
 
+> 预编译的 Windows x64 独立可执行文件可直接前往 [GitHub Releases](https://github.com/yexi-by/tg-archive/releases) 下载（附 `SHA256SUMS.txt` 校验文件）。
+
 ## 核心特性
 
 - **多客户端发现与进程守护**：自动识别本机默认目录（`%APPDATA%\Telegram Desktop\tdata`）、便携版目录、Windows `.lnk` 快捷方式（基于 `lnk` crate 解析）及运行中的客户端实例；按 `tdata` 目录隔离互斥，支持优雅关闭（`WM_CLOSE` → `WM_ENDSESSION`）并在任务结束或取消后留出连接排空缓冲自动重启原客户端，任务占用期间顶部自动警示避免手动双开。
@@ -79,3 +81,8 @@ pnpm tauri build --no-bundle
 # 构建调试版桌面二进制（输出至 src-tauri/target/debug/tg-archive.exe）
 pnpm tauri build --debug --no-bundle
 ```
+
+## 开源协议与说明
+
+- 本项目基于 [MIT License](./LICENSE) 开源；内置上游补丁 `src-tauri/patches/hermes-tdata` 保留其原有 MIT / Apache-2.0 双许可声明。
+- 本工具仅面向个人备份与归档本人有权访问的 Telegram 会话数据，请遵守当地法律法规及 Telegram 服务条款。

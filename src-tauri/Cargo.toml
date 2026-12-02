@@ -2,6 +2,8 @@
 name = "tg-archive"
 version = "0.1.0"
 description = "跨客户端、多账号 Telegram Desktop 本地归档与批量导出工具"
+license = "MIT"
+repository = "https://github.com/yexi-by/tg-archive"
 edition = "2024"
 rust-version = "1.95"
 
