@@ -12,6 +12,7 @@ use crate::models::{
     ClientWithAccounts, DialogItem, DialogQueryFilter, ExportProgressEvent, ExportRunSummary,
     ExportTaskRequest, ProxyConfig, ProxyMode, SyncDialogsRequest, SyncProgressEvent,
 };
+use crate::security::{is_redacted_proxy_placeholder, redact_proxy_url_for_ui};
 use crate::state::{ActiveTaskKind, AppState};
 use crate::telegram::active_filter::{TauriChannelProgressSink, sync_client_active_dialogs};
 use crate::telegram::exporter::{TauriChannelExportProgressSink, export_batch};
@@ -30,9 +31,13 @@ pub(crate) async fn scan_local_clients_impl(
 ) -> AppResult<Vec<ClientWithAccounts>> {
     let store = Arc::clone(&state.store);
     let vault = Arc::clone(&state.passcode_vault);
-    tokio::task::spawn_blocking(move || discovery::scan_with_store(&store, &vault))
-        .await
-        .map_err(|e| AppError::Internal(format!("client scan task panicked: {e}")))?
+    tokio::task::spawn_blocking(move || {
+        let mut clients = discovery::scan_with_store(&store, &vault)?;
+        redact_clients_for_ipc(&mut clients);
+        Ok(clients)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("client scan task panicked: {e}")))?
 }
 
 #[tauri::command]
@@ -54,7 +59,9 @@ pub(crate) async fn add_scan_root_impl(
     let vault = Arc::clone(&state.passcode_vault);
     tokio::task::spawn_blocking(move || {
         store.add_scan_root(&normalized)?;
-        discovery::scan_with_store(&store, &vault)
+        let mut clients = discovery::scan_with_store(&store, &vault)?;
+        redact_clients_for_ipc(&mut clients);
+        Ok(clients)
     })
     .await
     .map_err(|e| AppError::Internal(format!("add_scan_root task panicked: {e}")))?
@@ -125,24 +132,29 @@ pub(crate) async fn update_client_settings_impl(
         return Err(AppError::InvalidInput("客户端显示名称不能为空".to_string()));
     }
 
-    let normalized_proxy = validate_and_normalize_proxy(proxy)?;
-
     let store = Arc::clone(&state.store);
     let vault = Arc::clone(&state.passcode_vault);
     let cid = trimmed_id.to_string();
     let cname = trimmed_name.to_string();
 
     tokio::task::spawn_blocking(move || {
+        let existing = find_client_in_store(&store, &cid)?;
+        let normalized_proxy =
+            validate_and_normalize_proxy(proxy, existing.proxy.custom_url.as_deref())?;
         store.update_client_settings(&cid, &cname, &normalized_proxy, auto_restart_client)?;
         let mut client = find_client_in_store(&store, &cid)?;
         hydrate_client_runtime(&mut client, &vault, probe_running_pid);
+        redact_client_for_ipc(&mut client);
         Ok(client)
     })
     .await
     .map_err(|e| AppError::Internal(format!("update_client_settings task panicked: {e}")))?
 }
 
-fn validate_and_normalize_proxy(proxy: ProxyConfig) -> AppResult<ProxyConfig> {
+fn validate_and_normalize_proxy(
+    proxy: ProxyConfig,
+    existing_plain_url: Option<&str>,
+) -> AppResult<ProxyConfig> {
     match proxy.mode {
         ProxyMode::Custom => {
             let raw = proxy
@@ -153,6 +165,14 @@ fn validate_and_normalize_proxy(proxy: ProxyConfig) -> AppResult<ProxyConfig> {
                 .ok_or_else(|| {
                     AppError::ProxyConfig("自定义代理模式必须填写代理 URL".to_string())
                 })?;
+            if is_redacted_proxy_placeholder(raw, existing_plain_url)
+                && let Some(preserved) = existing_plain_url
+            {
+                return Ok(ProxyConfig {
+                    mode: ProxyMode::Custom,
+                    custom_url: Some(preserved.to_string()),
+                });
+            }
             parse_proxy_url(raw)?;
             Ok(ProxyConfig {
                 mode: ProxyMode::Custom,
@@ -169,6 +189,16 @@ fn validate_and_normalize_proxy(proxy: ProxyConfig) -> AppResult<ProxyConfig> {
                 custom_url: cleaned_url,
             })
         }
+    }
+}
+
+fn redact_client_for_ipc(client: &mut ClientWithAccounts) {
+    client.proxy.custom_url = redact_proxy_url_for_ui(client.proxy.custom_url.as_deref());
+}
+
+fn redact_clients_for_ipc(clients: &mut [ClientWithAccounts]) {
+    for client in clients {
+        redact_client_for_ipc(client);
     }
 }
 
@@ -218,6 +248,7 @@ pub(crate) async fn unlock_client_passcode_impl(
                 if probe_running_pid {
                     client.running_pid = find_running_pid_for_tdata(&client.tdata_path);
                 }
+                redact_client_for_ipc(&mut client);
                 Ok(client)
             }
             TdataInspection::PasscodeRequired => {
@@ -239,6 +270,7 @@ pub(crate) async fn unlock_client_passcode_impl(
                         if probe_running_pid {
                             client.running_pid = find_running_pid_for_tdata(&client.tdata_path);
                         }
+                        redact_client_for_ipc(&mut client);
                         Ok(client)
                     }
                     TdataInspection::PasscodeRequired => {
@@ -387,8 +419,8 @@ pub(crate) async fn get_export_history_impl(state: &AppState) -> AppResult<Vec<E
 }
 
 #[tauri::command]
-pub async fn open_path_in_explorer(
-    app: tauri::AppHandle,
+pub async fn open_path_in_explorer<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     path: String,
 ) -> Result<(), UiError> {
     let normalized = tokio::task::spawn_blocking(move || validate_explorer_path(&path))
@@ -720,9 +752,58 @@ mod tests {
         .expect("valid settings update");
         assert_eq!(updated.display_name, "工作站客户端 Alpha");
         assert_eq!(updated.proxy.mode, ProxyMode::Custom);
+        // IPC response never exposes plaintext proxy credentials
+        assert_eq!(
+            updated.proxy.custom_url.as_deref(),
+            Some("socks5://***@127.0.0.1:1080")
+        );
         assert!(updated.auto_restart_client);
         assert!(updated.passcode_unlocked);
         assert!(!updated.passcode_locked);
+
+        // Backend store still decrypts full credentials for MTProto connection
+        let stored_after = state
+            .store
+            .list_clients()
+            .expect("list clients")
+            .into_iter()
+            .find(|c| c.id == "client_alpha")
+            .expect("client_alpha");
+        assert_eq!(
+            stored_after.proxy.custom_url.as_deref(),
+            Some("socks5://alice:topsecret@127.0.0.1:1080")
+        );
+
+        // Re-submitting the UI-redacted placeholder preserves the DPAPI-protected credentials
+        let renamed = update_client_settings_impl(
+            &state,
+            "client_alpha",
+            "工作站客户端 Alpha 重命名",
+            ProxyConfig {
+                mode: ProxyMode::Custom,
+                custom_url: Some("socks5://***@127.0.0.1:1080".to_string()),
+            },
+            false,
+            false,
+        )
+        .await
+        .expect("update preserving redacted proxy credentials");
+        assert_eq!(renamed.display_name, "工作站客户端 Alpha 重命名");
+        assert_eq!(
+            renamed.proxy.custom_url.as_deref(),
+            Some("socks5://***@127.0.0.1:1080")
+        );
+        let stored_preserved = state
+            .store
+            .list_clients()
+            .expect("list clients")
+            .into_iter()
+            .find(|c| c.id == "client_alpha")
+            .expect("client_alpha");
+        assert_eq!(
+            stored_preserved.proxy.custom_url.as_deref(),
+            Some("socks5://alice:topsecret@127.0.0.1:1080")
+        );
     }
 
     #[tokio::test]
@@ -889,5 +970,142 @@ mod tests {
         });
         let res = handle.await.expect("tokio::spawn joined");
         assert!(matches!(res, Err(AppError::InvalidInput(_))));
+    }
+
+    #[test]
+    fn tauri_ipc_router_enforces_camel_case_contracts_dpapi_redaction_and_ui_errors() {
+        use tauri::test::{INVOKE_KEY, mock_builder, mock_context, noop_assets};
+        use tauri::webview::InvokeRequest;
+
+        let dir = SyntheticTdataBuilder::new()
+            .passcode("ipc-pass-99")
+            .add_account(0, 2, 700_001, [0x66u8; 256])
+            .build();
+
+        let store = Store::open_in_memory().expect("in-memory store");
+        store
+            .upsert_clients(&[sample_client("client_ipc", "IPC 客户端", dir.path())])
+            .expect("seed client");
+        store
+            .insert_export_run(&ExportRunSummary {
+                run_id: "run_ipc_1".to_string(),
+                started_at: 1_764_500_000,
+                finished_at: 1_764_500_010,
+                output_dir: "exports/ipc_1".to_string(),
+                total_dialogs: 1,
+                exported_dialogs: 1,
+                failed_dialogs: 0,
+                total_messages: 10,
+                total_media: 2,
+                status: "completed".to_string(),
+                errors: Vec::new(),
+            })
+            .expect("seed history");
+
+        let app_state = AppState::with_store(store);
+        let app = mock_builder()
+            .manage(app_state)
+            .invoke_handler(tauri::generate_handler![
+                scan_local_clients,
+                add_scan_root,
+                update_client_settings,
+                unlock_client_passcode,
+                lock_client_passcode,
+                sync_active_dialogs,
+                query_cached_dialogs,
+                start_export_task,
+                cancel_active_task,
+                get_export_history,
+                open_path_in_explorer,
+            ])
+            .build(mock_context(noop_assets()))
+            .expect("build mock tauri app");
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("build mock webview");
+
+        let invoke_json = |cmd: &str, body: serde_json::Value| -> Result<serde_json::Value, serde_json::Value> {
+            let req = InvokeRequest {
+                cmd: cmd.to_string(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: "http://tauri.localhost".parse().expect("url"),
+                body: tauri::ipc::InvokeBody::Json(body),
+                headers: Default::default(),
+                invoke_key: INVOKE_KEY.to_string(),
+            };
+            tauri::test::get_ipc_response(&webview, req)
+                .map(|body| body.deserialize::<serde_json::Value>().expect("valid ok json"))
+        };
+
+        // 1. Snake_case arguments must be rejected by real Tauri v2 command router
+        let bad_casing = invoke_json(
+            "update_client_settings",
+            serde_json::json!({
+                "client_id": "client_ipc",
+                "display_name": "Wrong Casing",
+                "proxy": { "mode": "direct", "custom_url": null },
+                "auto_restart_client": false
+            }),
+        );
+        assert!(bad_casing.is_err(), "snake_case args must fail real Tauri IPC dispatch");
+
+        // 2. Valid camelCase update_client_settings encrypts credentials & redacts IPC output
+        let updated = invoke_json(
+            "update_client_settings",
+            serde_json::json!({
+                "clientId": "client_ipc",
+                "displayName": "IPC 代理客户端",
+                "proxy": {
+                    "mode": "custom",
+                    "custom_url": "socks5://user1:SecretIpcPass@127.0.0.1:1080"
+                },
+                "autoRestartClient": true
+            }),
+        )
+        .expect("camelCase update_client_settings should succeed");
+        assert_eq!(updated["display_name"], "IPC 代理客户端");
+        assert_eq!(updated["proxy"]["custom_url"], "socks5://***@127.0.0.1:1080");
+        assert!(!updated.to_string().contains("SecretIpcPass"));
+
+        // 3. Passcode unlock & lock round-trip through real Tauri IPC router
+        let wrong_pass = invoke_json(
+            "unlock_client_passcode",
+            serde_json::json!({ "clientId": "client_ipc", "passcode": "wrong" }),
+        )
+        .expect_err("wrong passcode should return UiError");
+        assert_eq!(wrong_pass["code"], "invalid_passcode");
+
+        let unlocked = invoke_json(
+            "unlock_client_passcode",
+            serde_json::json!({ "clientId": "client_ipc", "passcode": "ipc-pass-99" }),
+        )
+        .expect("valid passcode unlock via IPC");
+        assert_eq!(unlocked["passcode_locked"], true);
+        assert_eq!(unlocked["passcode_unlocked"], true);
+        assert_eq!(unlocked["accounts"][0]["user_id"], 700_001);
+        assert_eq!(unlocked["proxy"]["custom_url"], "socks5://***@127.0.0.1:1080");
+
+        let locked = invoke_json(
+            "lock_client_passcode",
+            serde_json::json!({ "clientId": "client_ipc" }),
+        );
+        assert!(locked.is_ok());
+
+        // 4. Query dialogs, get_export_history, cancel_active_task, invalid open_path_in_explorer
+        let history = invoke_json("get_export_history", serde_json::json!({}))
+            .expect("get_export_history via IPC");
+        assert_eq!(history.as_array().map(Vec::len), Some(1));
+        assert_eq!(history[0]["run_id"], "run_ipc_1");
+
+        let cancel = invoke_json("cancel_active_task", serde_json::json!({}));
+        assert!(cancel.is_ok());
+
+        let missing_path_err = invoke_json(
+            "open_path_in_explorer",
+            serde_json::json!({ "path": "Z:\\nonexistent_ipc_path_999999" }),
+        )
+        .expect_err("missing path must return structured UiError");
+        assert_eq!(missing_path_err["code"], "not_found");
     }
 }

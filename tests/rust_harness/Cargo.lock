@@ -1787,6 +1787,7 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -4670,10 +4671,12 @@ dependencies = [
  "grammers-session 0.12.0",
  "grammers-tl-types 0.12.0",
  "hermes-tdata",
+ "md-5",
  "rand 0.9.5",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "sysinfo",
  "tauri",
  "tauri-build",

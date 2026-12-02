@@ -4,6 +4,7 @@ pub mod discovery;
 pub mod error;
 pub mod formatter;
 pub mod models;
+pub mod security;
 pub mod state;
 pub mod telegram;
 

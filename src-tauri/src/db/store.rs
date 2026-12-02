@@ -12,6 +12,7 @@ use crate::models::{
     AccountSlot, ChatType, ClientWithAccounts, DialogItem, DialogQueryFilter, ExportRunSummary,
     ExportWatermark, ProxyConfig, ProxyMode, ScanRoot,
 };
+use crate::security::{protect_proxy_url_for_storage, unprotect_proxy_url_from_storage};
 
 const CURRENT_SCHEMA_VERSION: i32 = 2;
 
@@ -279,6 +280,8 @@ impl Store {
 
             for client in clients {
                 let launch_args_json = serde_json::to_string(&client.launch_args)?;
+                let protected_proxy_url =
+                    protect_proxy_url_for_storage(client.proxy.custom_url.as_deref())?;
                 stmt.execute(params![
                     client.id,
                     client.display_name,
@@ -286,7 +289,7 @@ impl Store {
                     client.exe_path,
                     launch_args_json,
                     client.proxy.mode.as_str(),
-                    client.proxy.custom_url,
+                    protected_proxy_url,
                     i32::from(client.auto_restart_client),
                     now,
                 ])?;
@@ -340,16 +343,26 @@ impl Store {
                     let mode: ProxyMode = proxy_mode_str
                         .parse()
                         .map_err(AppError::Internal)?;
+                    let custom_url = match unprotect_proxy_url_from_storage(
+                        proxy_custom_url.as_deref(),
+                    ) {
+                        Ok(url) => url,
+                        Err(err) => {
+                            tracing::warn!(
+                                client_id = %id,
+                                error = %err,
+                                "unable to decrypt stored proxy credentials; clearing custom proxy URL"
+                            );
+                            None
+                        }
+                    };
                     Ok(ClientWithAccounts {
                         id,
                         display_name,
                         tdata_path,
                         exe_path,
                         launch_args,
-                        proxy: ProxyConfig {
-                            mode,
-                            custom_url: proxy_custom_url,
-                        },
+                        proxy: ProxyConfig { mode, custom_url },
                         auto_restart_client,
                         running_pid: None,
                         passcode_locked: false,
@@ -399,6 +412,7 @@ impl Store {
         proxy: &ProxyConfig,
         auto_restart_client: bool,
     ) -> AppResult<()> {
+        let protected_proxy_url = protect_proxy_url_for_storage(proxy.custom_url.as_deref())?;
         let conn = self.lock_conn()?;
         let affected = conn.execute(
             "UPDATE clients
@@ -412,7 +426,7 @@ impl Store {
                 client_id,
                 display_name,
                 proxy.mode.as_str(),
-                proxy.custom_url,
+                protected_proxy_url,
                 i32::from(auto_restart_client),
                 now_unix_ts(),
             ],
@@ -1847,5 +1861,51 @@ mod tests {
             .expect("query probed dialog after v0->v2 migration");
         assert_eq!(probed_visible.len(), 1);
         assert_eq!(probed_visible[0].peer_id, 8002);
+    }
+
+    #[test]
+    fn custom_proxy_credentials_are_encrypted_at_rest_in_sqlite_and_decrypted_on_read() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let db_path = dir.path().join("secure_proxy.db");
+        let store = Store::open(&db_path).expect("open store");
+
+        let mut client = sample_client("c_sec", "portable/sec/tdata");
+        client.proxy = ProxyConfig {
+            mode: ProxyMode::Custom,
+            custom_url: Some("socks5://proxyuser:UltraSecretPass99@127.0.0.1:1080".to_string()),
+        };
+        store.upsert_clients(&[client]).expect("upsert client");
+
+        // Verify raw SQLite column & raw file bytes contain no plaintext credentials
+        let raw_stored: Option<String> = store
+            .lock_conn()
+            .unwrap()
+            .query_row(
+                "SELECT proxy_custom_url FROM clients WHERE id = 'c_sec'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("query raw proxy_custom_url");
+        let raw_stored = raw_stored.expect("stored proxy url");
+        assert!(raw_stored.starts_with(crate::security::DPAPI_PROXY_PREFIX));
+        #[cfg(windows)]
+        {
+            assert!(!raw_stored.contains("proxyuser"));
+            assert!(!raw_stored.contains("UltraSecretPass99"));
+            let db_bytes = fs::read(&db_path).expect("read db bytes");
+            assert!(
+                !db_bytes
+                    .windows(b"UltraSecretPass99".len())
+                    .any(|w| w == b"UltraSecretPass99")
+            );
+        }
+
+        // Verify list_clients transparently decrypts for backend usage
+        let loaded = store.list_clients().expect("list clients");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(
+            loaded[0].proxy.custom_url.as_deref(),
+            Some("socks5://proxyuser:UltraSecretPass99@127.0.0.1:1080")
+        );
     }
 }
