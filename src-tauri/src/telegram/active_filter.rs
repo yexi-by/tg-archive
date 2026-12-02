@@ -11,11 +11,11 @@ use grammers_session::types::PeerId;
 use grammers_tl_types as tl;
 use tokio_util::sync::CancellationToken;
 
-use crate::db::Store;
-use crate::discovery::{AcquireOptions, ProcessGuard};
+use crate::db::{CachedDialogRecord, Store};
+use crate::discovery::{AcquireOptions, ProcessGuard, resolve_roaming_appdata_dir};
 use crate::error::{AppError, AppResult, sanitize_error_message};
 use crate::models::{
-    ChatType, ClientWithAccounts, DialogItem, SyncDialogsRequest, SyncProgressEvent,
+    AccountSlot, ChatType, ClientWithAccounts, DialogItem, SyncDialogsRequest, SyncProgressEvent,
 };
 
 use super::client_factory::{
@@ -90,23 +90,33 @@ pub fn evaluate_boundary_probe(probe_msg_dates: &[i64], start_ts: i64, end_ts: i
         .is_some_and(|newest| newest >= start_ts)
 }
 
-/// Optional-bound variant of [`evaluate_boundary_probe`].
-pub fn evaluate_boundary_probe_opt(
+/// Optional-bound variant of [`evaluate_boundary_probe`] returning the newest
+/// in-window message timestamp when a boundary probe succeeds.
+pub fn find_boundary_probe_match_ts(
     probe_msg_dates: &[i64],
     start_ts: Option<i64>,
     end_ts: Option<i64>,
-) -> bool {
+) -> Option<i64> {
     if let (Some(s), Some(e)) = (start_ts, end_ts)
         && s > e
     {
-        return false;
+        return None;
     }
     probe_msg_dates
         .iter()
         .copied()
         .filter(|&d| d > 0 && end_ts.is_none_or(|e| d <= e))
         .max()
-        .is_some_and(|newest| start_ts.is_none_or(|s| newest >= s))
+        .filter(|&newest| start_ts.is_none_or(|s| newest >= s))
+}
+
+/// Optional-bound variant of [`evaluate_boundary_probe`].
+pub fn evaluate_boundary_probe_opt(
+    probe_msg_dates: &[i64],
+    start_ts: Option<i64>,
+    end_ts: Option<i64>,
+) -> bool {
+    find_boundary_probe_match_ts(probe_msg_dates, start_ts, end_ts).is_some()
 }
 
 /// Computes `messages.getHistory` `offset_date` safely.
@@ -382,44 +392,70 @@ pub fn match_dialog_folders(
 
 /// Deduplicates dialogs by `(account_id, peer_id)` before `Store::replace_account_dialogs`.
 pub fn deduplicate_dialogs_by_peer(dialogs: Vec<DialogItem>) -> Vec<DialogItem> {
-    let mut by_key: HashMap<(String, i64), DialogItem> = HashMap::with_capacity(dialogs.len());
+    let records = dialogs
+        .into_iter()
+        .map(|item| CachedDialogRecord {
+            item,
+            probed_message_at: None,
+        })
+        .collect();
+    deduplicate_cached_dialogs_by_peer(records)
+        .into_iter()
+        .map(|rec| rec.item)
+        .collect()
+}
 
-    for item in dialogs {
-        let key = (item.account_id.clone(), item.peer_id);
+/// Deduplicates synced dialog records by `(account_id, peer_id)` while preserving
+/// any boundary-probed in-window message timestamp.
+pub fn deduplicate_cached_dialogs_by_peer(
+    dialogs: Vec<CachedDialogRecord>,
+) -> Vec<CachedDialogRecord> {
+    let mut by_key: HashMap<(String, i64), CachedDialogRecord> =
+        HashMap::with_capacity(dialogs.len());
+
+    for record in dialogs {
+        let key = (record.item.account_id.clone(), record.item.peer_id);
         match by_key.get_mut(&key) {
             Some(existing) => {
                 let mut seen_folders: HashSet<String> =
-                    existing.folders.iter().cloned().collect();
-                for f in &item.folders {
+                    existing.item.folders.iter().cloned().collect();
+                for f in &record.item.folders {
                     let trimmed = f.trim();
                     if !trimmed.is_empty() && seen_folders.insert(trimmed.to_string()) {
-                        existing.folders.push(trimmed.to_string());
+                        existing.item.folders.push(trimmed.to_string());
                     }
                 }
-                existing.unread_count = existing.unread_count.max(item.unread_count);
-                if item.last_message_at > existing.last_message_at
-                    || (item.last_message_at == existing.last_message_at
-                        && item.synced_at > existing.synced_at)
+                existing.item.unread_count =
+                    existing.item.unread_count.max(record.item.unread_count);
+                let merged_probe = match (existing.probed_message_at, record.probed_message_at) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+                if record.item.last_message_at > existing.item.last_message_at
+                    || (record.item.last_message_at == existing.item.last_message_at
+                        && record.item.synced_at > existing.item.synced_at)
                 {
-                    let merged_folders = std::mem::take(&mut existing.folders);
-                    let max_unread = existing.unread_count;
-                    *existing = item;
-                    existing.folders = merged_folders;
-                    existing.unread_count = max_unread;
+                    let merged_folders = std::mem::take(&mut existing.item.folders);
+                    let max_unread = existing.item.unread_count;
+                    existing.item = record.item;
+                    existing.item.folders = merged_folders;
+                    existing.item.unread_count = max_unread;
                 }
+                existing.probed_message_at = merged_probe;
             }
             None => {
-                by_key.insert(key, item);
+                by_key.insert(key, record);
             }
         }
     }
 
-    let mut out: Vec<DialogItem> = by_key.into_values().collect();
+    let mut out: Vec<CachedDialogRecord> = by_key.into_values().collect();
     out.sort_by(|a, b| {
-        b.last_message_at
-            .cmp(&a.last_message_at)
-            .then_with(|| a.peer_id.cmp(&b.peer_id))
-            .then_with(|| a.account_id.cmp(&b.account_id))
+        b.item
+            .last_message_at
+            .cmp(&a.item.last_message_at)
+            .then_with(|| a.item.peer_id.cmp(&b.item.peer_id))
+            .then_with(|| a.item.account_id.cmp(&b.item.account_id))
     });
     out
 }
@@ -544,6 +580,21 @@ impl SyncProgressSink for TauriChannelProgressSink {
     }
 }
 
+pub fn build_sync_acquire_options(
+    client: &ClientWithAccounts,
+    force_close: bool,
+) -> AcquireOptions {
+    AcquireOptions {
+        client_id: client.id.clone(),
+        tdata_path: PathBuf::from(&client.tdata_path),
+        auto_restart: client.auto_restart_client,
+        force_close,
+        fallback_exe_path: client.exe_path.as_deref().map(PathBuf::from),
+        fallback_launch_args: client.launch_args.clone(),
+        appdata_dir: resolve_roaming_appdata_dir(),
+    }
+}
+
 /// Synchronizes live dialogs & profiles for the requested client and account slots.
 ///
 /// Order of operations:
@@ -601,15 +652,7 @@ pub async fn sync_client_active_dialogs(
 
     let lease = process_guard
         .acquire(
-            AcquireOptions {
-                client_id: client.id.clone(),
-                tdata_path: PathBuf::from(&client.tdata_path),
-                auto_restart: client.auto_restart_client,
-                force_close: req.force_close_running,
-                fallback_exe_path: client.exe_path.as_deref().map(PathBuf::from),
-                fallback_launch_args: client.launch_args.clone(),
-                appdata_dir: None,
-            },
+            build_sync_acquire_options(client, req.force_close_running),
             cancel.clone(),
         )
         .await?;
@@ -667,6 +710,138 @@ pub async fn sync_client_active_dialogs(
     }
 }
 
+pub trait DialogProbeDriver: Send + Sync {
+    fn probe_history_dates(
+        &self,
+        peer: tl::enums::InputPeer,
+        offset_date: i32,
+        cancel: &CancellationToken,
+    ) -> impl std::future::Future<Output = AppResult<Vec<i64>>> + Send;
+}
+
+struct LiveDialogProbeDriver<'a> {
+    handle: &'a TelegramSessionHandle,
+}
+
+impl DialogProbeDriver for LiveDialogProbeDriver<'_> {
+    async fn probe_history_dates(
+        &self,
+        peer: tl::enums::InputPeer,
+        offset_date: i32,
+        cancel: &CancellationToken,
+    ) -> AppResult<Vec<i64>> {
+        let client = self.handle.client();
+        let req = tl::functions::messages::GetHistory {
+            peer,
+            offset_id: 0,
+            offset_date,
+            add_offset: 0,
+            limit: 1,
+            max_id: 0,
+            min_id: 0,
+            hash: 0,
+        };
+
+        match invoke_cancellable_flood(self.handle, cancel, || client.invoke(&req)).await {
+            Ok(msgs) => Ok(extract_message_dates(&msgs)),
+            Err(AppError::Telegram(msg)) if is_ignorable_dialog_probe_error(&msg) => {
+                tracing::warn!(error = %msg, "skipping dialog after non-fatal boundary probe error");
+                Ok(Vec::new())
+            }
+            Err(other) => Err(other),
+        }
+    }
+}
+
+pub async fn evaluate_dialog_record_with_probe<D: DialogProbeDriver>(
+    driver: &D,
+    item: DialogItem,
+    input_peer: tl::enums::InputPeer,
+    start_ts: Option<i64>,
+    end_ts: Option<i64>,
+    cancel: &CancellationToken,
+) -> AppResult<Option<CachedDialogRecord>> {
+    let decision = classify_dialog_stage_opt(item.last_message_at, start_ts, end_ts)?;
+    match decision {
+        PruningDecision::Exclude => Ok(None),
+        PruningDecision::Include => Ok(Some(CachedDialogRecord {
+            item,
+            probed_message_at: None,
+        })),
+        PruningDecision::ProbeBoundary => {
+            let Some(probed_ts) =
+                probe_dialog_boundary_with_driver(driver, input_peer, start_ts, end_ts, cancel)
+                    .await?
+            else {
+                return Ok(None);
+            };
+            Ok(Some(CachedDialogRecord {
+                item,
+                probed_message_at: Some(probed_ts),
+            }))
+        }
+    }
+}
+
+pub fn persist_synced_account_dialogs(
+    store: &Store,
+    updated_slot: &AccountSlot,
+    matched: Vec<CachedDialogRecord>,
+    sink: &dyn SyncProgressSink,
+) -> AppResult<Vec<DialogItem>> {
+    let deduped = deduplicate_cached_dialogs_by_peer(matched);
+    store.replace_account_dialogs_with_probes(&updated_slot.id, &deduped)?;
+    store.update_account_profile(updated_slot)?;
+
+    sink.emit(SyncProgressEvent::AccountCompleted {
+        account_id: updated_slot.id.clone(),
+        dialog_count: deduped.len(),
+    });
+
+    Ok(deduped.into_iter().map(|rec| rec.item).collect())
+}
+
+pub async fn sync_candidates_with_probe_driver<D: DialogProbeDriver>(
+    store: &Store,
+    updated_slot: &AccountSlot,
+    driver: &D,
+    candidates: Vec<(DialogItem, tl::enums::InputPeer)>,
+    req: &SyncDialogsRequest,
+    sink: &dyn SyncProgressSink,
+    cancel: &CancellationToken,
+) -> AppResult<Vec<DialogItem>> {
+    if let (Some(s), Some(e)) = (req.start_ts, req.end_ts)
+        && s > e
+    {
+        return Err(AppError::InvalidInput(format!(
+            "start_ts ({s}) cannot exceed end_ts ({e})"
+        )));
+    }
+    let wanted_types: Option<HashSet<ChatType>> = (!req.chat_types.is_empty())
+        .then(|| req.chat_types.iter().copied().collect());
+    let mut matched = Vec::new();
+    for (item, input_peer) in candidates {
+        if let Some(allowed) = wanted_types.as_ref()
+            && !allowed.contains(&item.chat_type)
+        {
+            continue;
+        }
+        if let Some(record) = evaluate_dialog_record_with_probe(
+            driver,
+            item,
+            input_peer,
+            req.start_ts,
+            req.end_ts,
+            cancel,
+        )
+        .await?
+        {
+            matched.push(record);
+        }
+    }
+    persist_synced_account_dialogs(store, updated_slot, matched, sink)
+}
+
 async fn sync_single_account(
     store: &Store,
     handle: &TelegramSessionHandle,
@@ -675,6 +850,7 @@ async fn sync_single_account(
     cancel: &CancellationToken,
 ) -> AppResult<Vec<DialogItem>> {
     let client = handle.client();
+    let probe_driver = LiveDialogProbeDriver { handle };
     let now_ts = now_unix_ts();
 
     let me = invoke_cancellable_flood(handle, cancel, || client.get_me()).await?;
@@ -700,7 +876,7 @@ async fn sync_single_account(
     let wanted_types: Option<HashSet<ChatType>> = (!req.chat_types.is_empty())
         .then(|| req.chat_types.iter().copied().collect());
 
-    let mut matched = Vec::new();
+    let mut matched: Vec<CachedDialogRecord> = Vec::new();
     let mut scanned_count = 0usize;
     let mut saw_archive_folder = false;
 
@@ -744,8 +920,8 @@ async fn sync_single_account(
         }
 
         scanned_count += 1;
-        if let Some(item) = evaluate_live_dialog(
-            handle,
+        if let Some(record) = evaluate_live_dialog(
+            &probe_driver,
             &updated_slot.id,
             &dialog,
             &folder_specs,
@@ -756,7 +932,7 @@ async fn sync_single_account(
         )
         .await?
         {
-            matched.push(item);
+            matched.push(record);
         }
 
         if scanned_count.is_multiple_of(20) {
@@ -771,6 +947,7 @@ async fn sync_single_account(
     if saw_archive_folder {
         let archived_items = fetch_archived_dialogs(
             handle,
+            &probe_driver,
             &updated_slot.id,
             &folder_specs,
             wanted_types.as_ref(),
@@ -789,16 +966,7 @@ async fn sync_single_account(
         matched_count: matched.len(),
     });
 
-    let deduped = deduplicate_dialogs_by_peer(matched);
-    store.replace_account_dialogs(&updated_slot.id, &deduped)?;
-    store.update_account_profile(&updated_slot)?;
-
-    sink.emit(SyncProgressEvent::AccountCompleted {
-        account_id: updated_slot.id,
-        dialog_count: deduped.len(),
-    });
-
-    Ok(deduped)
+    persist_synced_account_dialogs(store, &updated_slot, matched, sink)
 }
 
 async fn fetch_dialog_folders(
@@ -821,8 +989,8 @@ async fn fetch_dialog_folders(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn evaluate_live_dialog(
-    handle: &TelegramSessionHandle,
+async fn evaluate_live_dialog<D: DialogProbeDriver>(
+    probe_driver: &D,
     account_id: &str,
     dialog: &Dialog,
     folder_specs: &[FolderSpec],
@@ -830,7 +998,7 @@ async fn evaluate_live_dialog(
     req: &SyncDialogsRequest,
     now_ts: i64,
     cancel: &CancellationToken,
-) -> AppResult<Option<DialogItem>> {
+) -> AppResult<Option<CachedDialogRecord>> {
     let peer = dialog.peer();
     let (chat_type, username) = classify_peer_chat_type(peer);
     if let Some(allowed) = wanted_types
@@ -847,27 +1015,6 @@ async fn evaluate_live_dialog(
         .last_message
         .as_ref()
         .map_or(0, |m| m.date().as_second().max(0));
-
-    let decision = classify_dialog_stage_opt(last_msg_ts, req.start_ts, req.end_ts)?;
-    let include = match decision {
-        PruningDecision::Exclude => false,
-        PruningDecision::Include => true,
-        PruningDecision::ProbeBoundary => {
-            let input_peer: tl::enums::InputPeer = dialog.peer_ref().into();
-            probe_dialog_boundary(
-                handle,
-                input_peer,
-                req.start_ts,
-                req.end_ts,
-                cancel,
-            )
-            .await?
-        }
-    };
-
-    if !include {
-        return Ok(None);
-    }
 
     let (is_contact, is_bot) = match peer {
         Peer::User(u) => (u.contact(), u.is_bot()),
@@ -890,8 +1037,9 @@ async fn evaluate_live_dialog(
 
     let title = peer_display_title(peer, peer_id);
     let last_message_preview = format_last_message_preview(dialog.last_message.as_ref());
+    let input_peer: tl::enums::InputPeer = dialog.peer_ref().into();
 
-    Ok(Some(DialogItem {
+    let item = DialogItem {
         account_id: account_id.to_string(),
         peer_id,
         title,
@@ -902,12 +1050,23 @@ async fn evaluate_live_dialog(
         last_message_preview,
         unread_count,
         synced_at: now_ts,
-    }))
+    };
+
+    evaluate_dialog_record_with_probe(
+        probe_driver,
+        item,
+        input_peer,
+        req.start_ts,
+        req.end_ts,
+        cancel,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn fetch_archived_dialogs(
+async fn fetch_archived_dialogs<D: DialogProbeDriver>(
     handle: &TelegramSessionHandle,
+    probe_driver: &D,
     account_id: &str,
     folder_specs: &[FolderSpec],
     wanted_types: Option<&HashSet<ChatType>>,
@@ -915,7 +1074,7 @@ async fn fetch_archived_dialogs(
     now_ts: i64,
     scanned_count: &mut usize,
     cancel: &CancellationToken,
-) -> AppResult<Vec<DialogItem>> {
+) -> AppResult<Vec<CachedDialogRecord>> {
     let client = handle.client();
     let mut results = Vec::new();
     let mut offset_date: i32 = 0;
@@ -992,19 +1151,6 @@ async fn fetch_archived_dialogs(
             }
 
             let last_msg_ts = msg_date.max(0);
-            let decision = classify_dialog_stage_opt(last_msg_ts, req.start_ts, req.end_ts)?;
-            let include = match decision {
-                PruningDecision::Exclude => false,
-                PruningDecision::Include => true,
-                PruningDecision::ProbeBoundary => {
-                    probe_dialog_boundary(handle, input_peer, req.start_ts, req.end_ts, cancel)
-                        .await?
-                }
-            };
-            if !include {
-                continue;
-            }
-
             let (is_muted, is_read, _is_archived, unread_count) =
                 extract_dialog_flags(raw_dialog, now_ts);
             let folders = match_dialog_folders(
@@ -1020,7 +1166,7 @@ async fn fetch_archived_dialogs(
                 },
             );
 
-            results.push(DialogItem {
+            let item = DialogItem {
                 account_id: account_id.to_string(),
                 peer_id,
                 title,
@@ -1031,7 +1177,20 @@ async fn fetch_archived_dialogs(
                 last_message_preview: format_raw_message_preview(msg_opt),
                 unread_count,
                 synced_at: now_ts,
-            });
+            };
+
+            if let Some(record) = evaluate_dialog_record_with_probe(
+                probe_driver,
+                item,
+                input_peer,
+                req.start_ts,
+                req.end_ts,
+                cancel,
+            )
+            .await?
+            {
+                results.push(record);
+            }
         }
 
         if is_last_chunk || next_offset_date == 0 {
@@ -1045,43 +1204,22 @@ async fn fetch_archived_dialogs(
     Ok(results)
 }
 
-async fn probe_dialog_boundary(
-    handle: &TelegramSessionHandle,
+async fn probe_dialog_boundary_with_driver<D: DialogProbeDriver>(
+    driver: &D,
     peer: tl::enums::InputPeer,
     start_ts: Option<i64>,
     end_ts: Option<i64>,
     cancel: &CancellationToken,
-) -> AppResult<bool> {
+) -> AppResult<Option<i64>> {
     let Some(end_bound) = end_ts else {
-        return Ok(true);
+        return Ok(None);
     };
     let Some(offset_date) = compute_boundary_probe_offset_date(end_bound) else {
-        return Ok(false);
+        return Ok(None);
     };
 
-    let client = handle.client();
-    let req = tl::functions::messages::GetHistory {
-        peer,
-        offset_id: 0,
-        offset_date,
-        add_offset: 0,
-        limit: 1,
-        max_id: 0,
-        min_id: 0,
-        hash: 0,
-    };
-
-    match invoke_cancellable_flood(handle, cancel, || client.invoke(&req)).await {
-        Ok(msgs) => {
-            let dates = extract_message_dates(&msgs);
-            Ok(evaluate_boundary_probe_opt(&dates, start_ts, end_ts))
-        }
-        Err(AppError::Telegram(msg)) if is_ignorable_dialog_probe_error(&msg) => {
-            tracing::warn!(error = %msg, "skipping dialog after non-fatal boundary probe error");
-            Ok(false)
-        }
-        Err(other) => Err(other),
-    }
+    let dates = driver.probe_history_dates(peer, offset_date, cancel).await?;
+    Ok(find_boundary_probe_match_ts(&dates, start_ts, end_ts))
 }
 
 fn is_ignorable_dialog_probe_error(msg: &str) -> bool {
@@ -1880,5 +2018,165 @@ mod tests {
         let (_, _, is_archived, unread) = extract_dialog_flags(&folder, 1_700_000_000);
         assert!(is_archived);
         assert_eq!(unread, i32::MAX);
+    }
+
+    #[test]
+    fn build_sync_acquire_options_populates_roaming_appdata_dir() {
+        use crate::models::ProxyConfig;
+
+        let client = ClientWithAccounts {
+            id: "client_default".to_string(),
+            display_name: "Desktop".to_string(),
+            tdata_path: r"D:\synthetic\Roaming\Telegram Desktop\tdata".to_string(),
+            exe_path: Some(r"D:\synthetic\ProgramFiles\Telegram Desktop\Telegram.exe".to_string()),
+            launch_args: Vec::new(),
+            proxy: ProxyConfig::default(),
+            auto_restart_client: true,
+            running_pid: None,
+            passcode_locked: false,
+            passcode_unlocked: false,
+            accounts: Vec::new(),
+        };
+        let opts = build_sync_acquire_options(&client, false);
+        assert_eq!(opts.appdata_dir, resolve_roaming_appdata_dir());
+        if cfg!(windows) {
+            assert!(opts.appdata_dir.is_some());
+        }
+    }
+
+    struct MockProbeDriver {
+        dates_by_channel_id: HashMap<i64, Vec<i64>>,
+    }
+
+    impl DialogProbeDriver for MockProbeDriver {
+        async fn probe_history_dates(
+            &self,
+            peer: tl::enums::InputPeer,
+            _offset_date: i32,
+            _cancel: &CancellationToken,
+        ) -> AppResult<Vec<i64>> {
+            let key = match peer {
+                tl::enums::InputPeer::Channel(c) => c.channel_id,
+                tl::enums::InputPeer::Chat(c) => c.chat_id,
+                tl::enums::InputPeer::User(u) => u.user_id,
+                _ => 0,
+            };
+            Ok(self.dates_by_channel_id.get(&key).cloned().unwrap_or_default())
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_candidates_with_probe_driver_keeps_probe_boundary_visible_in_store_query() {
+        use crate::models::{DialogQueryFilter, ProxyConfig};
+
+        let store = Store::open_in_memory().expect("open store");
+        let slot = AccountSlot {
+            id: "c_sync:100001".to_string(),
+            client_id: "c_sync".to_string(),
+            slot_index: 0,
+            user_id: 100_001,
+            dc_id: 2,
+            display_name: Some("Alice".to_string()),
+            username: Some("alice_dev".to_string()),
+            phone_masked: None,
+            last_synced_at: None,
+        };
+        store
+            .upsert_clients(&[ClientWithAccounts {
+                id: "c_sync".to_string(),
+                display_name: "Client Sync".to_string(),
+                tdata_path: "portable/tdata".to_string(),
+                exe_path: None,
+                launch_args: Vec::new(),
+                proxy: ProxyConfig::default(),
+                auto_restart_client: false,
+                running_pid: None,
+                passcode_locked: false,
+                passcode_unlocked: true,
+                accounts: vec![slot.clone()],
+            }])
+            .expect("upsert client");
+        store
+            .upsert_accounts("c_sync", std::slice::from_ref(&slot))
+            .expect("upsert account");
+
+        let start_ts = 1_764_500_000_i64;
+        let end_ts = 1_764_547_200_i64;
+        let probed_in_window_ts = 1_764_525_000_i64;
+
+        let mut dates_by_channel_id = HashMap::new();
+        dates_by_channel_id.insert(2002_i64, vec![probed_in_window_ts]);
+        dates_by_channel_id.insert(2003_i64, vec![start_ts - 10]);
+        let driver = MockProbeDriver {
+            dates_by_channel_id,
+        };
+
+        let candidates = vec![
+            (
+                make_dialog("c_sync:100001", -1_000_000_002_001, "窗口内会话", end_ts - 100, vec!["常用群组"]),
+                tl::enums::InputPeer::Channel(tl::types::InputPeerChannel {
+                    channel_id: 2001,
+                    access_hash: 0,
+                }),
+            ),
+            (
+                make_dialog("c_sync:100001", -1_000_000_002_002, "边界后命中会话", end_ts + 3600, vec!["常用群组"]),
+                tl::enums::InputPeer::Channel(tl::types::InputPeerChannel {
+                    channel_id: 2002,
+                    access_hash: 0,
+                }),
+            ),
+            (
+                make_dialog("c_sync:100001", -1_000_000_002_003, "边界后未命中会话", end_ts + 7200, vec!["常用群组"]),
+                tl::enums::InputPeer::Channel(tl::types::InputPeerChannel {
+                    channel_id: 2003,
+                    access_hash: 0,
+                }),
+            ),
+        ];
+
+        let req = SyncDialogsRequest {
+            client_id: "c_sync".to_string(),
+            account_ids: vec![slot.id.clone()],
+            start_ts: Some(start_ts),
+            end_ts: Some(end_ts),
+            chat_types: Vec::new(),
+            force_close_running: false,
+        };
+        let sink = VecProgressSink::new();
+        let synced = sync_candidates_with_probe_driver(
+            &store,
+            &slot,
+            &driver,
+            candidates,
+            &req,
+            &sink,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("sync candidates");
+
+        assert_eq!(synced.len(), 2);
+        let probe_hit_synced = synced
+            .iter()
+            .find(|d| d.peer_id == -1_000_000_002_002)
+            .expect("probe boundary dialog synced");
+        assert_eq!(probe_hit_synced.last_message_at, end_ts + 3600);
+
+        // Immediately simulate appStore.refreshDialogs() -> Store::query_dialogs(start_ts, end_ts)
+        let queried = store
+            .query_dialogs(&DialogQueryFilter {
+                account_ids: vec![slot.id.clone()],
+                start_ts: Some(start_ts),
+                end_ts: Some(end_ts),
+                ..DialogQueryFilter::default()
+            })
+            .expect("post-sync query_dialogs");
+        assert_eq!(queried.len(), 2);
+        let visible_probe_hit = queried
+            .iter()
+            .find(|d| d.peer_id == -1_000_000_002_002)
+            .expect("ProbeBoundary dialog must remain visible in post-sync query_dialogs");
+        assert_eq!(visible_probe_hit.last_message_at, end_ts + 3600);
     }
 }

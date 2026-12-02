@@ -195,7 +195,13 @@ pub fn decrypt_key_data(key_data: &KeyData, passcode: &[u8]) -> Result<KeyInfo> 
     let count = usize::try_from(count_raw)
         .map_err(|_| Error::invalid_format(format!("invalid account count: {count_raw}")))?;
 
-    if count == 0 || count > MAX_ACCOUNTS {
+    if count == 0 {
+        return Ok(KeyInfo {
+            local_key,
+            account_indices: Vec::new(),
+        });
+    }
+    if count > MAX_ACCOUNTS {
         return Err(Error::invalid_format(format!(
             "invalid account count: {}",
             count_raw

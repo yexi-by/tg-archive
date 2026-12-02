@@ -349,30 +349,15 @@ pub(crate) async fn start_export_task_impl(
     validate_ts_range(req.start_ts, req.end_ts)?;
     let (_task_guard, cancel) = state.try_begin_task(ActiveTaskKind::Export)?;
 
-    let store = Arc::clone(&state.store);
-    let vault = Arc::clone(&state.passcode_vault);
-    let process_guard = Arc::clone(&state.process_guard);
-
-    // `export_batch` holds `Option<&dyn Fn(u64)>` across an await in `exporter.rs`, making its
-    // future `!Send`. Execute it on a dedicated blocking-thread Tokio runtime so the Tauri async
-    // command future remains `Send` without modifying M4's `exporter.rs`.
-    tokio::task::spawn_blocking(move || {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .map_err(|e| AppError::Internal(format!("failed to create export runtime: {e}")))?;
-        rt.block_on(export_batch(
-            &store,
-            &vault,
-            &process_guard,
-            &req,
-            sink.as_ref(),
-            cancel,
-        ))
-    })
+    export_batch(
+        &state.store,
+        &state.passcode_vault,
+        &state.process_guard,
+        &req,
+        sink.as_ref(),
+        cancel,
+    )
     .await
-    .map_err(|e| AppError::Internal(format!("export task panicked: {e}")))?
 }
 
 #[tauri::command]
@@ -496,14 +481,7 @@ fn hydrate_client_runtime(
 
 fn find_running_pid_for_tdata(tdata_path: &str) -> Option<u32> {
     let target_key = discovery::canonical_tdata_key(Path::new(tdata_path));
-    let appdata = std::env::var_os("APPDATA")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("USERPROFILE")
-                .filter(|v| !v.is_empty())
-                .map(|p| PathBuf::from(p).join("AppData").join("Roaming"))
-        });
+    let appdata = discovery::resolve_roaming_appdata_dir();
 
     let processes = discovery::scanner::collect_running_processes().ok()?;
     for proc in processes {
@@ -875,5 +853,41 @@ mod tests {
         let normalized =
             validate_explorer_path(&temp.path().to_string_lossy()).expect("valid existing dir");
         assert!(normalized.exists());
+    }
+
+    #[tokio::test]
+    async fn start_export_task_impl_future_is_send_on_tokio_spawn() {
+        use crate::models::{ExportTarget, ExportTaskRequest, MediaPolicy};
+        use crate::telegram::exporter::VecExportProgressSink;
+
+        let state = Arc::new(AppState::with_store(
+            Store::open_in_memory().expect("in-memory store"),
+        ));
+        let temp = TempDir::new().expect("temp dir");
+        let req = ExportTaskRequest {
+            targets: vec![ExportTarget {
+                account_id: "missing_acc".to_string(),
+                peer_id: 12345,
+            }],
+            start_ts: Some(200),
+            end_ts: Some(100), // fails fast with InvalidInput after exercising Send future
+            incremental: false,
+            media_policy: MediaPolicy::MetadataOnly,
+            max_file_size_mb: 0,
+            export_markdown: true,
+            export_jsonl: true,
+            output_dir: temp.path().to_string_lossy().into_owned(),
+            timezone_offset_minutes: 0,
+            force_close_running: false,
+        };
+        let sink: Arc<dyn crate::telegram::exporter::ExportProgressSink + Send + Sync> =
+            Arc::new(VecExportProgressSink::new());
+
+        let state_clone = Arc::clone(&state);
+        let handle = tokio::spawn(async move {
+            start_export_task_impl(&state_clone, req, sink).await
+        });
+        let res = handle.await.expect("tokio::spawn joined");
+        assert!(matches!(res, Err(AppError::InvalidInput(_))));
     }
 }

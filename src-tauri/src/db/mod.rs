@@ -1,3 +1,3 @@
 pub mod store;
 
-pub use store::{Store, default_db_path};
+pub use store::{CachedDialogRecord, Store, default_db_path};

@@ -272,16 +272,21 @@ mod tests {
 
     #[tokio::test]
     async fn bounded_shutdown_aborts_stalled_runner_under_3s_sla() {
+        use std::sync::Arc;
+
         let blackhole = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind blackhole listener");
         let blackhole_addr = blackhole.local_addr().unwrap();
 
+        let connected_notify = Arc::new(tokio::sync::Notify::new());
+        let connected_signal = Arc::clone(&connected_notify);
         // Accept connections and intentionally hold them silent so SenderPoolRunner::create_connection stalls.
         let blackhole_task = tokio::spawn(async move {
             let mut held = Vec::new();
             while let Ok((stream, _)) = blackhole.accept().await {
                 held.push(stream);
+                connected_signal.notify_one();
             }
         });
 
@@ -313,8 +318,10 @@ mod tests {
         let client_clone = handle.client().clone();
         let stalled_rpc = tokio::spawn(async move { client_clone.get_me().await });
 
-        // Wait briefly so SenderPoolRunner enters create_connection() against the blackhole socket.
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        // Wait deterministically until SenderPoolRunner connects to the blackhole socket.
+        tokio::time::timeout(Duration::from_secs(2), connected_notify.notified())
+            .await
+            .expect("SenderPoolRunner must connect to blackhole proxy before shutdown");
 
         let started = Instant::now();
         handle.shutdown_within(Duration::from_millis(300)).await;
@@ -336,15 +343,20 @@ mod tests {
 
     #[tokio::test]
     async fn run_cancellable_aborts_immediately_when_token_cancels() {
+        use std::sync::Arc;
+
+        let started_notify = Arc::new(tokio::sync::Notify::new());
+        let started_waiter = Arc::clone(&started_notify);
         let cancel = CancellationToken::new();
         let cancel_clone = cancel.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(40)).await;
+            started_waiter.notified().await;
             cancel_clone.cancel();
         });
 
         let started = Instant::now();
         let res: AppResult<()> = run_cancellable(&cancel, async {
+            started_notify.notify_one();
             tokio::time::sleep(Duration::from_secs(10)).await;
             Ok(())
         })

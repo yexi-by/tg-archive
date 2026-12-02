@@ -5,12 +5,14 @@ pub mod proxy;
 pub mod tdata_bridge;
 
 pub use active_filter::{
-    DialogMetadataForFolder, FolderSpec, NoopProgressSink, PruningDecision, SyncProgressSink,
-    TauriChannelProgressSink, VecProgressSink, classify_dialog_stage, classify_dialog_stage_opt,
-    classify_peer_chat_type, compute_boundary_probe_offset_date, deduplicate_dialogs_by_peer,
-    evaluate_boundary_probe, evaluate_boundary_probe_opt, format_last_message_preview,
+    DialogMetadataForFolder, DialogProbeDriver, FolderSpec, NoopProgressSink, PruningDecision,
+    SyncProgressSink, TauriChannelProgressSink, VecProgressSink, build_sync_acquire_options,
+    classify_dialog_stage, classify_dialog_stage_opt, classify_peer_chat_type,
+    compute_boundary_probe_offset_date, deduplicate_cached_dialogs_by_peer,
+    deduplicate_dialogs_by_peer, evaluate_boundary_probe, evaluate_boundary_probe_opt,
+    evaluate_dialog_record_with_probe, find_boundary_probe_match_ts, format_last_message_preview,
     format_raw_message_preview, input_peer_to_bot_api_id, mask_phone_number, match_dialog_folders,
-    sync_client_active_dialogs,
+    persist_synced_account_dialogs, sync_candidates_with_probe_driver, sync_client_active_dialogs,
 };
 pub use client_factory::{
     DEFAULT_SHUTDOWN_TIMEOUT, SessionConnectOptions, TelegramSessionHandle, connect_account_session,
@@ -18,7 +20,8 @@ pub use client_factory::{
 };
 pub use exporter::{
     ExportProgressSink, MediaClass, NoopExportProgressSink, TauriChannelExportProgressSink,
-    VecExportProgressSink, deduplicate_export_targets, export_batch, should_download_media,
+    VecExportProgressSink, build_export_acquire_options, deduplicate_export_targets, export_batch,
+    is_complete_file_on_disk, should_download_media,
 };
 pub use proxy::{
     LoopbackTunnelGuard, ProxyEndpoint, RawSystemProxySettings, ResolvedProxy, SystemProxyReader,

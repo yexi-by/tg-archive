@@ -60,6 +60,7 @@ interface AppStoreState {
   customEndDate: string;
   selectedChatTypes: ChatType[];
   selectedFolder: string | null;
+  knownFolders: string[];
   selectedTargets: Record<string, ExportTarget>;
 
   syncing: boolean;
@@ -136,12 +137,45 @@ interface AppStoreState {
 
 let latestQuerySeq = 0;
 
+function sanitizeMaxFileSizeMb(val: number): number {
+  if (!Number.isFinite(val) || val <= 0) {
+    return 0;
+  }
+  return Math.min(0xffffffff, Math.trunc(val));
+}
+
 function extractClientIdFromError(err: UiError): string | null {
   if (!err.detail) {
     return null;
   }
   const match = /client_id=([^\s,]+)/.exec(err.detail);
   return match ? match[1] : null;
+}
+
+function collectSortedFolders(dialogs: DialogItem[]): string[] {
+  const set = new Set<string>();
+  for (const d of dialogs) {
+    for (const f of d.folders) {
+      const trimmed = f.trim();
+      if (trimmed) {
+        set.add(trimmed);
+      }
+    }
+  }
+  return Array.from(set).sort((a, b) => a.localeCompare(b, "zh-CN"));
+}
+
+function mergeSortedFolders(existing: string[], dialogs: DialogItem[]): string[] {
+  const set = new Set(existing);
+  for (const d of dialogs) {
+    for (const f of d.folders) {
+      const trimmed = f.trim();
+      if (trimmed) {
+        set.add(trimmed);
+      }
+    }
+  }
+  return Array.from(set).sort((a, b) => a.localeCompare(b, "zh-CN"));
 }
 
 export const useAppStore = create<AppStoreState>()((set, get) => ({
@@ -161,6 +195,7 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
   customEndDate: "",
   selectedChatTypes: [],
   selectedFolder: null,
+  knownFolders: [],
   selectedTargets: {},
 
   syncing: false,
@@ -272,7 +307,7 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
   setExportOutputDir: (exportOutputDir) => set({ exportOutputDir }),
   setMediaPolicy: (mediaPolicy) => set({ mediaPolicy }),
   setMaxFileSizeMb: (maxFileSizeMb) =>
-    set({ maxFileSizeMb: Number.isFinite(maxFileSizeMb) && maxFileSizeMb >= 0 ? maxFileSizeMb : 0 }),
+    set({ maxFileSizeMb: sanitizeMaxFileSizeMb(maxFileSizeMb) }),
   setIncremental: (incremental) => set({ incremental }),
   setExportMarkdown: (exportMarkdown) => set({ exportMarkdown }),
   setExportJsonl: (exportJsonl) => set({ exportJsonl }),
@@ -402,6 +437,13 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
       bannerError:
         state.bannerError?.code === "invalid_input" ? null : state.bannerError,
     }));
+    const isUnfiltered =
+      selectedAccountIds.length === 0 &&
+      start_ts === null &&
+      end_ts === null &&
+      selectedChatTypes.length === 0 &&
+      !(selectedFolder?.trim()) &&
+      !keyword.trim();
     try {
       const dialogs = await queryCachedDialogs({
         account_ids: selectedAccountIds,
@@ -412,7 +454,13 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
         keyword: keyword.trim() || null,
       });
       if (seq === latestQuerySeq) {
-        set({ dialogs, querying: false });
+        set((state) => ({
+          dialogs,
+          querying: false,
+          knownFolders: isUnfiltered
+            ? collectSortedFolders(dialogs)
+            : mergeSortedFolders(state.knownFolders, dialogs),
+        }));
       }
     } catch (err) {
       if (seq === latestQuerySeq) {
@@ -443,6 +491,19 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
       customStartDate,
       customEndDate,
     );
+    if (start_ts !== null && end_ts !== null && start_ts > end_ts) {
+      set({
+        syncing: false,
+        syncStatusText: null,
+        bannerError: {
+          code: "invalid_input",
+          message: "开始日期不能晚于结束日期",
+          detail: null,
+          retryable: false,
+        },
+      });
+      return;
+    }
 
     set({
       syncing: true,
@@ -453,7 +514,7 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
     });
 
     try {
-      await syncActiveDialogs(
+      const syncedDialogs = await syncActiveDialogs(
         {
           client_id: clientId,
           account_ids: accountIds,
@@ -479,7 +540,10 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
         },
       );
 
-      set({ syncing: false });
+      set((state) => ({
+        syncing: false,
+        knownFolders: mergeSortedFolders(state.knownFolders, syncedDialogs),
+      }));
       await get().scanClients();
       await get().refreshDialogs();
     } catch (err) {
@@ -584,11 +648,11 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
           end_ts,
           incremental: state.incremental,
           media_policy: state.mediaPolicy,
-          max_file_size_mb: state.maxFileSizeMb,
+          max_file_size_mb: sanitizeMaxFileSizeMb(state.maxFileSizeMb),
           export_markdown: state.exportMarkdown,
           export_jsonl: state.exportJsonl,
           output_dir: state.exportOutputDir.trim(),
-          timezone_offset_minutes: -new Date().getTimezoneOffset(),
+          timezone_offset_minutes: -new Date().getTimezoneOffset() || 0,
           force_close_running: forceCloseOverride ?? state.forceCloseRunning,
         },
         (evt) => {

@@ -292,6 +292,9 @@ fn map_hermes_error(
             }
         }
         HermesError::NoAccounts => AppError::NoAccounts(client_id.to_string()),
+        HermesError::InvalidFormat { ref message } if message == "invalid account count: 0" => {
+            AppError::NoAccounts(client_id.to_string())
+        }
         HermesError::Io(io_err) => AppError::Io(io_err),
         other => AppError::Telegram(other.to_string()),
     }
@@ -817,5 +820,32 @@ pub(crate) mod tests {
 
         let corrupt_err = inspect_tdata("client_corrupt", corrupt_dir.path(), None).unwrap_err();
         assert!(matches!(corrupt_err, AppError::Telegram(_)));
+    }
+
+    #[test]
+    fn zero_account_tdata_maps_to_no_accounts() {
+        let zero_dir = SyntheticTdataBuilder::new().build();
+        let err_inspect = inspect_tdata("client_zero", zero_dir.path(), None).unwrap_err();
+        assert!(
+            matches!(err_inspect, AppError::NoAccounts(ref cid) if cid == "client_zero"),
+            "0-account key_datas must map to NoAccounts, got {err_inspect:?}"
+        );
+        let err_load = load_tdata_sessions("client_zero", zero_dir.path(), None).unwrap_err();
+        assert!(matches!(err_load, AppError::NoAccounts(ref cid) if cid == "client_zero"));
+
+        // 1-account key_datas with missing MTP slot file must also map to NoAccounts.
+        let missing_slot_dir = SyntheticTdataBuilder::new()
+            .add_account(0, 2, 100_001, [0x42u8; 256])
+            .build();
+        let slot_file = missing_slot_dir
+            .path()
+            .join(format!("{}s", mtp_file_part("data")));
+        fs::remove_file(&slot_file).expect("remove mtp slot file");
+        let err_missing_slot =
+            inspect_tdata("client_missing_slot", missing_slot_dir.path(), None).unwrap_err();
+        assert!(
+            matches!(err_missing_slot, AppError::NoAccounts(ref cid) if cid == "client_missing_slot"),
+            "1-account with missing slot file must map to NoAccounts, got {err_missing_slot:?}"
+        );
     }
 }

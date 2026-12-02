@@ -1,0 +1,21 @@
+{
+  "name": "tg-archive-e2e",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=26.0.0"
+  },
+  "scripts": {
+    "test": "node ./run_e2e.mjs --tier all",
+    "test:list": "node ./run_e2e.mjs --list",
+    "test:self-check": "node ./run_e2e.mjs --self-check",
+    "test:tier1": "node ./run_e2e.mjs --tier 1",
+    "test:tier2": "node ./run_e2e.mjs --tier 2",
+    "test:tier3": "node ./run_e2e.mjs --tier 3",
+    "test:tier4": "node ./run_e2e.mjs --tier 4"
+  },
+  "optionalDependencies": {
+    "playwright-core": "*"
+  }
+}

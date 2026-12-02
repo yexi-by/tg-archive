@@ -1053,7 +1053,8 @@ fn write_chat_markdown(
             }
         }
 
-        let body = msg.text.trim();
+        let normalized_body = msg.text.replace("\r\n", "\n").replace('\r', "\n");
+        let body = normalized_body.trim();
         let service_body = msg
             .service_action
             .as_deref()
@@ -2150,5 +2151,85 @@ mod tests {
             &mut used,
         );
         assert!(!media_clean.chars().any(is_bidi_control));
+    }
+
+    #[test]
+    fn chat_markdown_normalizes_bare_cr_and_crlf_without_raw_cr_leakage() {
+        let temp = TempDir::new().expect("temp dir");
+        let config = BundleConfig {
+            run_id: "run_cr_norm".to_string(),
+            started_at: 1_733_050_000,
+            start_ts: None,
+            end_ts: None,
+            incremental: false,
+            media_policy: MediaPolicy::MetadataOnly,
+            max_file_size_mb: 0,
+            export_markdown: true,
+            export_jsonl: false,
+            output_dir: temp.path().to_path_buf(),
+            timezone_offset_minutes: 480,
+        };
+
+        let mut writer = ExportBundleWriter::new(config).expect("writer");
+        let acc = sample_account();
+        let dlg = sample_dialog();
+        let layout = writer.allocate_dialog_layout(&acc, &dlg).expect("layout");
+
+        let mk_msg = |msg_id: i32, ts: i64, text: &str| BundleMessage {
+            msg_id,
+            timestamp: ts,
+            sender_id: Some(100_001),
+            sender_name: Some("Alice".to_string()),
+            sender_username: Some("alice_dev".to_string()),
+            sender_rank: None,
+            reply_to_msg_id: None,
+            reply_snippet: None,
+            fwd_from: None,
+            edited_at: None,
+            topic_id: None,
+            topic_title: None,
+            text: text.to_string(),
+            is_service: false,
+            service_action: None,
+            attachments: Vec::new(),
+        };
+
+        let data = BundleDialogData {
+            account: acc,
+            dialog: dlg,
+            messages: vec![
+                mk_msg(1, 1_733_000_000, "alpha\r# Heading"),
+                mk_msg(2, 1_733_000_010, "line1\nline2\rline3"),
+                mk_msg(3, 1_733_000_020, "win1\r\nwin2\r\n# Fake"),
+                mk_msg(4, 1_733_000_030, "# SingleHeading\r"),
+            ],
+            speakers: BTreeMap::new(),
+            attachments: Vec::new(),
+            watermark_before_msg_id: None,
+            watermark_after_msg_id: Some(4),
+        };
+        writer.write_dialog_bundle(&layout, &data).expect("write bundle");
+
+        let raw_bytes = fs::read(&layout.markdown_path).expect("read chat.md bytes");
+        assert!(
+            !raw_bytes.contains(&b'\r'),
+            "chat.md must contain zero raw CR bytes"
+        );
+
+        let md = String::from_utf8(raw_bytes).expect("utf8");
+        assert!(md.contains("  > alpha\n  > # Heading\n"), "md={md}");
+        assert!(
+            md.contains("  > line1\n  > line2\n  > line3\n"),
+            "md={md}"
+        );
+        assert!(
+            md.contains("  > win1\n  > win2\n  > # Fake\n"),
+            "md={md}"
+        );
+        assert!(md.contains(": \\# SingleHeading\n"), "md={md}");
+        assert!(
+            !md.lines().any(|line| line.starts_with("# Heading") || line.starts_with("# Fake")),
+            "normalized heading must stay inside blockquote"
+        );
     }
 }

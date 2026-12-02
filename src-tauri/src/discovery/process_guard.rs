@@ -109,100 +109,28 @@ impl WindowCloser for Win32WindowCloser {
         use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
 
         let hwnds = collect_hwnds_for_pids(pids);
-        let mut posted = 0usize;
-        for hwnd in hwnds {
-            let res = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-            if res.is_ok() {
-                posted += 1;
+        if !hwnds.is_empty() {
+            let mut posted = 0usize;
+            for hwnd in hwnds {
+                let res = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+                if res.is_ok() {
+                    posted += 1;
+                }
             }
+            let _ = HWND::default();
+            return Ok(posted);
         }
-        let _ = HWND::default();
-        Ok(posted)
+
+        Ok(send_wm_close_other_desktops(pids))
     }
 
     fn send_end_session(&self, pids: &[u32]) -> AppResult<usize> {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-        use windows::Win32::UI::WindowsAndMessaging::{
-            SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_ENDSESSION, WM_QUERYENDSESSION,
-        };
-
         let hwnds = collect_hwnds_for_pids(pids);
-        if hwnds.is_empty() {
-            return Ok(0);
+        if !hwnds.is_empty() {
+            return Ok(dispatch_end_session_to_hwnds(self, pids, hwnds));
         }
 
-        let raw_hwnds: Vec<usize> = hwnds.into_iter().map(|h| h.0 as usize).collect();
-        let next_idx = AtomicUsize::new(0);
-        let sent = AtomicUsize::new(0);
-        let worker_count = raw_hwnds.len().min(16);
-        let deadline = Instant::now() + Duration::from_millis(1_500);
-
-        std::thread::scope(|scope| {
-            for _ in 0..worker_count {
-                scope.spawn(|| {
-                    loop {
-                        if Instant::now() >= deadline {
-                            break;
-                        }
-                        if !pids.iter().any(|&pid| self.is_pid_alive(pid)) {
-                            break;
-                        }
-                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                        let Some(&raw_hwnd) = raw_hwnds.get(idx) else {
-                            break;
-                        };
-                        let hwnd = HWND(raw_hwnd as *mut std::ffi::c_void);
-
-                        let query_timeout_ms = deadline
-                            .saturating_duration_since(Instant::now())
-                            .as_millis()
-                            .min(500) as u32;
-                        if query_timeout_ms == 0 {
-                            break;
-                        }
-                        let mut query_result: usize = 0;
-                        let _ = unsafe {
-                            SendMessageTimeoutW(
-                                hwnd,
-                                WM_QUERYENDSESSION,
-                                WPARAM(0),
-                                LPARAM(0),
-                                SMTO_ABORTIFHUNG,
-                                query_timeout_ms,
-                                Some(&mut query_result),
-                            )
-                        };
-
-                        if !pids.iter().any(|&pid| self.is_pid_alive(pid)) {
-                            sent.fetch_add(1, Ordering::Relaxed);
-                            break;
-                        }
-
-                        let end_timeout_ms = deadline
-                            .saturating_duration_since(Instant::now())
-                            .as_millis()
-                            .min(1_000) as u32;
-                        if end_timeout_ms > 0 {
-                            let _ = unsafe {
-                                SendMessageTimeoutW(
-                                    hwnd,
-                                    WM_ENDSESSION,
-                                    WPARAM(1),
-                                    LPARAM(0),
-                                    SMTO_ABORTIFHUNG,
-                                    end_timeout_ms,
-                                    None,
-                                )
-                            };
-                        }
-                        sent.fetch_add(1, Ordering::Relaxed);
-                    }
-                });
-            }
-        });
-
-        Ok(sent.load(Ordering::Relaxed))
+        Ok(send_end_session_other_desktops(self, pids))
     }
 
     fn is_pid_alive(&self, pid: u32) -> bool {
@@ -235,6 +163,331 @@ impl WindowCloser for Win32WindowCloser {
             }
         }
     }
+}
+
+#[cfg(windows)]
+fn dispatch_end_session_to_hwnds(
+    closer: &Win32WindowCloser,
+    pids: &[u32],
+    hwnds: Vec<windows::Win32::Foundation::HWND>,
+) -> usize {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_ENDSESSION, WM_QUERYENDSESSION,
+    };
+
+    if hwnds.is_empty() {
+        return 0;
+    }
+
+    let raw_hwnds: Vec<usize> = hwnds.into_iter().map(|h| h.0 as usize).collect();
+    let next_idx = AtomicUsize::new(0);
+    let sent = AtomicUsize::new(0);
+    let worker_count = raw_hwnds.len().min(16);
+    let deadline = Instant::now() + Duration::from_millis(1_500);
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| {
+                loop {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    if !pids.iter().any(|&pid| closer.is_pid_alive(pid)) {
+                        break;
+                    }
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    let Some(&raw_hwnd) = raw_hwnds.get(idx) else {
+                        break;
+                    };
+                    let hwnd = HWND(raw_hwnd as *mut std::ffi::c_void);
+
+                    let query_timeout_ms = deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis()
+                        .min(500) as u32;
+                    if query_timeout_ms == 0 {
+                        break;
+                    }
+                    let mut query_result: usize = 0;
+                    let _ = unsafe {
+                        SendMessageTimeoutW(
+                            hwnd,
+                            WM_QUERYENDSESSION,
+                            WPARAM(0),
+                            LPARAM(0),
+                            SMTO_ABORTIFHUNG,
+                            query_timeout_ms,
+                            Some(&mut query_result),
+                        )
+                    };
+
+                    if !pids.iter().any(|&pid| closer.is_pid_alive(pid)) {
+                        sent.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
+
+                    let end_timeout_ms = deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis()
+                        .min(1_000) as u32;
+                    if end_timeout_ms > 0 {
+                        let _ = unsafe {
+                            SendMessageTimeoutW(
+                                hwnd,
+                                WM_ENDSESSION,
+                                WPARAM(1),
+                                LPARAM(0),
+                                SMTO_ABORTIFHUNG,
+                                end_timeout_ms,
+                                None,
+                            )
+                        };
+                    }
+                    sent.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+    });
+
+    sent.load(Ordering::Relaxed)
+}
+
+#[cfg(windows)]
+fn list_accessible_desktop_names() -> Vec<String> {
+    use windows::Win32::Foundation::LPARAM;
+    use windows::Win32::System::StationsAndDesktops::{EnumDesktopsW, GetProcessWindowStation};
+    use windows::core::{BOOL, PCWSTR};
+
+    unsafe extern "system" fn enum_desktop_proc(name: PCWSTR, lparam: LPARAM) -> BOOL {
+        let out = unsafe { &mut *(lparam.0 as *mut Vec<String>) };
+        if !name.is_null() {
+            let s = unsafe { name.to_string() }.unwrap_or_default();
+            if !s.is_empty() {
+                out.push(s);
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut names = Vec::new();
+    if let Ok(hwinsta) = unsafe { GetProcessWindowStation() } {
+        let ptr = (&mut names as *mut Vec<String>) as isize;
+        let _ = unsafe { EnumDesktopsW(Some(hwinsta), Some(enum_desktop_proc), LPARAM(ptr)) };
+    }
+    names
+}
+
+#[cfg(windows)]
+fn open_desktop_for_messages(name: &str) -> Option<windows::Win32::System::StationsAndDesktops::HDESK> {
+    use windows::Win32::System::StationsAndDesktops::{
+        DESKTOP_ENUMERATE, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS, OpenDesktopW,
+    };
+    use windows::core::PCWSTR;
+
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let access = DESKTOP_READOBJECTS.0 | DESKTOP_WRITEOBJECTS.0 | DESKTOP_ENUMERATE.0;
+    unsafe { OpenDesktopW(PCWSTR(wide.as_ptr()), Default::default(), false, access) }.ok()
+}
+
+#[cfg(windows)]
+struct ThreadDesktopGuard {
+    hdesk: Option<windows::Win32::System::StationsAndDesktops::HDESK>,
+    orig_desktop: Option<windows::Win32::System::StationsAndDesktops::HDESK>,
+}
+
+#[cfg(windows)]
+impl ThreadDesktopGuard {
+    fn attach(desktop_name: &str) -> Option<Self> {
+        use windows::Win32::System::StationsAndDesktops::{
+            CloseDesktop, GetThreadDesktop, SetThreadDesktop,
+        };
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+
+        let hdesk = open_desktop_for_messages(desktop_name)?;
+        // Capture the thread's original desktop BEFORE SetThreadDesktop(hdesk).
+        // Never call CloseDesktop on handles returned by GetThreadDesktop.
+        let orig_desktop = unsafe { GetThreadDesktop(GetCurrentThreadId()) }
+            .ok()
+            .filter(|d| !d.is_invalid());
+        if unsafe { SetThreadDesktop(hdesk) }.is_err() {
+            let _ = unsafe { CloseDesktop(hdesk) };
+            return None;
+        }
+        Some(Self {
+            hdesk: Some(hdesk),
+            orig_desktop,
+        })
+    }
+
+    fn restore_and_close_inner(&mut self) -> Option<windows::core::Result<()>> {
+        use windows::Win32::System::StationsAndDesktops::{CloseDesktop, SetThreadDesktop};
+
+        let hdesk = self.hdesk.take()?;
+        if let Some(orig) = self.orig_desktop.take() {
+            let _ = unsafe { SetThreadDesktop(orig) };
+        }
+        Some(unsafe { CloseDesktop(hdesk) })
+    }
+
+    #[cfg(test)]
+    fn detach_and_close(mut self) -> windows::core::Result<()> {
+        self.restore_and_close_inner().unwrap_or(Ok(()))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ThreadDesktopGuard {
+    fn drop(&mut self) {
+        if let Some(Err(err)) = self.restore_and_close_inner() {
+            tracing::warn!("CloseDesktop failed after restoring thread desktop: {err}");
+        }
+    }
+}
+
+#[cfg(windows)]
+fn send_wm_close_other_desktops(pids: &[u32]) -> usize {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+
+    let mut total = 0usize;
+    for desktop_name in list_accessible_desktop_names() {
+        let pids_owned = pids.to_vec();
+        let posted = std::thread::spawn(move || {
+            let Some(_desktop_guard) = ThreadDesktopGuard::attach(&desktop_name) else {
+                return 0usize;
+            };
+            let mut count = 0usize;
+            for hwnd in collect_hwnds_for_pids(&pids_owned) {
+                if unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok() {
+                    count += 1;
+                }
+            }
+            count
+        })
+        .join()
+        .unwrap_or(0);
+        total += posted;
+    }
+    total
+}
+
+#[cfg(windows)]
+fn send_end_session_other_desktops(closer: &Win32WindowCloser, pids: &[u32]) -> usize {
+    let mut total = 0usize;
+    for desktop_name in list_accessible_desktop_names() {
+        if !pids.iter().any(|&pid| closer.is_pid_alive(pid)) {
+            break;
+        }
+        let pids_owned = pids.to_vec();
+        let desktop_copy = desktop_name.clone();
+        // Run inside a dedicated thread attached to the target desktop so
+        // SendMessageTimeoutW operates on valid desktop HWNDs.
+        let sent = std::thread::spawn(move || {
+            let Some(_desktop_guard) = ThreadDesktopGuard::attach(&desktop_copy) else {
+                return 0usize;
+            };
+            let hwnds = collect_hwnds_for_pids(&pids_owned);
+            if hwnds.is_empty() {
+                return 0usize;
+            }
+            dispatch_end_session_to_hwnds_on_desktop(pids_owned, hwnds, &desktop_copy)
+        })
+        .join()
+        .unwrap_or(0);
+        total += sent;
+    }
+    total
+}
+
+#[cfg(windows)]
+fn dispatch_end_session_to_hwnds_on_desktop(
+    pids: Vec<u32>,
+    hwnds: Vec<windows::Win32::Foundation::HWND>,
+    desktop_name: &str,
+) -> usize {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_ENDSESSION, WM_QUERYENDSESSION,
+    };
+
+    let raw_hwnds: Vec<usize> = hwnds.into_iter().map(|h| h.0 as usize).collect();
+    let next_idx = AtomicUsize::new(0);
+    let sent = AtomicUsize::new(0);
+    let worker_count = raw_hwnds.len().min(16);
+    let deadline = Instant::now() + Duration::from_millis(1_500);
+    let closer = Win32WindowCloser;
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| {
+                let Some(_desktop_guard) = ThreadDesktopGuard::attach(desktop_name) else {
+                    return;
+                };
+                loop {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    if !pids.iter().any(|&pid| closer.is_pid_alive(pid)) {
+                        break;
+                    }
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    let Some(&raw_hwnd) = raw_hwnds.get(idx) else {
+                        break;
+                    };
+                    let hwnd = HWND(raw_hwnd as *mut std::ffi::c_void);
+
+                    let query_timeout_ms = deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis()
+                        .min(500) as u32;
+                    if query_timeout_ms == 0 {
+                        break;
+                    }
+                    let mut query_result: usize = 0;
+                    let _ = unsafe {
+                        SendMessageTimeoutW(
+                            hwnd,
+                            WM_QUERYENDSESSION,
+                            WPARAM(0),
+                            LPARAM(0),
+                            SMTO_ABORTIFHUNG,
+                            query_timeout_ms,
+                            Some(&mut query_result),
+                        )
+                    };
+
+                    if !pids.iter().any(|&pid| closer.is_pid_alive(pid)) {
+                        sent.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
+
+                    let end_timeout_ms = deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis()
+                        .min(1_000) as u32;
+                    if end_timeout_ms > 0 {
+                        let _ = unsafe {
+                            SendMessageTimeoutW(
+                                hwnd,
+                                WM_ENDSESSION,
+                                WPARAM(1),
+                                LPARAM(0),
+                                SMTO_ABORTIFHUNG,
+                                end_timeout_ms,
+                                None,
+                            )
+                        };
+                    }
+                    sent.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+    });
+
+    sent.load(Ordering::Relaxed)
 }
 
 #[cfg(windows)]
@@ -588,6 +841,7 @@ mod tests {
         alive_pids: Mutex<Vec<u32>>,
         exit_on_wm_close: bool,
         exit_on_end_session: bool,
+        on_drained: Option<Arc<tokio::sync::Notify>>,
     }
 
     impl MockWindowCloser {
@@ -598,7 +852,13 @@ mod tests {
                 alive_pids: Mutex::new(initial_alive),
                 exit_on_wm_close,
                 exit_on_end_session,
+                on_drained: None,
             }
+        }
+
+        fn with_on_drained_notify(mut self, notify: Arc<tokio::sync::Notify>) -> Self {
+            self.on_drained = Some(notify);
+            self
         }
     }
 
@@ -620,7 +880,15 @@ mod tests {
         }
 
         fn is_pid_alive(&self, pid: u32) -> bool {
-            self.alive_pids.lock().unwrap().contains(&pid)
+            let alive = self.alive_pids.lock().unwrap().contains(&pid);
+            if !alive
+                && (!self.wm_close_pids.lock().unwrap().is_empty()
+                    || !self.end_session_pids.lock().unwrap().is_empty())
+                && let Some(notify) = &self.on_drained
+            {
+                notify.notify_one();
+            }
+            alive
         }
     }
 
@@ -762,7 +1030,11 @@ mod tests {
         let inspector = Arc::new(MockInspector {
             processes: Mutex::new(vec![proc_c]),
         });
-        let closer = Arc::new(MockWindowCloser::new(vec![333], false, true));
+        let drained_notify = Arc::new(tokio::sync::Notify::new());
+        let closer = Arc::new(
+            MockWindowCloser::new(vec![333], false, true)
+                .with_on_drained_notify(Arc::clone(&drained_notify)),
+        );
         let launcher = Arc::new(MockLauncher::default());
         let mut cfg = fast_test_config();
         cfg.tcp_drain_delay = Duration::from_millis(600);
@@ -775,8 +1047,9 @@ mod tests {
 
         let cancel = CancellationToken::new();
         let cancel_clone = cancel.clone();
+        let drained_waiter = Arc::clone(&drained_notify);
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(120)).await;
+            drained_waiter.notified().await;
             cancel_clone.cancel();
         });
 
@@ -962,7 +1235,7 @@ mod tests {
             .spawn()
             .expect("spawn dummy win32 child");
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(10);
         while !ready_path.is_file() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -1070,7 +1343,7 @@ mod tests {
 
         let marker_out = temp.path().join("relaunch_args.txt");
         let ps_script = format!(
-            "& {{ param([Parameter(ValueFromRemainingArguments=$true)]$r); ($r -join '|') | Set-Content -Path '{}'; Start-Sleep -Milliseconds 1500 }}",
+            "& {{ param([Parameter(ValueFromRemainingArguments=$true)]$r); ($r -join '|') | Set-Content -Path '{}'; Start-Sleep -Seconds 15 }}",
             marker_out.display()
         );
         let ps_args = vec![
@@ -1095,7 +1368,7 @@ mod tests {
         let _kill_guard = ChildKillGuard(Some(child));
 
         let inspector = SysinfoProcessInspector;
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(20);
         let mut matched = false;
         while Instant::now() < deadline {
             let list = inspector.list_running().expect("list_running");
@@ -1133,7 +1406,7 @@ mod tests {
             })
             .expect("StdProcessLauncher spawn");
 
-        let deadline2 = Instant::now() + Duration::from_secs(5);
+        let deadline2 = Instant::now() + Duration::from_secs(20);
         let mut content = String::new();
         while Instant::now() < deadline2 {
             if marker_relaunch.is_file()
@@ -1294,21 +1567,46 @@ mod tests {
                 cwd: Some(client_dir),
             }]),
         });
+        struct NotifyingWin32Closer {
+            inner: Win32WindowCloser,
+            on_end_session: Arc<tokio::sync::Notify>,
+        }
+
+        impl WindowCloser for NotifyingWin32Closer {
+            fn send_wm_close(&self, pids: &[u32]) -> AppResult<usize> {
+                self.inner.send_wm_close(pids)
+            }
+
+            fn send_end_session(&self, pids: &[u32]) -> AppResult<usize> {
+                self.on_end_session.notify_one();
+                self.inner.send_end_session(pids)
+            }
+
+            fn is_pid_alive(&self, pid: u32) -> bool {
+                self.inner.is_pid_alive(pid)
+            }
+        }
+
+        let end_session_notify = Arc::new(tokio::sync::Notify::new());
         let launcher = Arc::new(MockLauncher::default());
         let mut cfg = fast_test_config();
         cfg.wm_close_timeout = Duration::from_millis(80);
         cfg.end_session_timeout = Duration::from_millis(120);
         let guard = ProcessGuard::with_deps(
             inspector,
-            Arc::new(Win32WindowCloser),
+            Arc::new(NotifyingWin32Closer {
+                inner: Win32WindowCloser,
+                on_end_session: Arc::clone(&end_session_notify),
+            }),
             launcher.clone(),
             cfg,
         );
 
         let cancel = CancellationToken::new();
         let cancel_clone = cancel.clone();
+        let end_session_waiter = Arc::clone(&end_session_notify);
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            end_session_waiter.notified().await;
             cancel_clone.cancel();
         });
 
@@ -1342,5 +1640,66 @@ mod tests {
             "cancellation took {elapsed:?}, expected < 1s (and < 3s SLA)"
         );
         assert_eq!(launcher.launched.lock().unwrap().len(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn thread_desktop_guard_restores_original_desktop_before_closing_without_error_busy() {
+        use windows::Win32::System::StationsAndDesktops::GetThreadDesktop;
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+
+        let names = list_accessible_desktop_names();
+        assert!(
+            !names.is_empty(),
+            "expected at least one accessible desktop in process window station"
+        );
+
+        let handle = std::thread::spawn(move || {
+            let orig_before = unsafe { GetThreadDesktop(GetCurrentThreadId()) }
+                .expect("original thread desktop");
+
+            let target_name = names
+                .into_iter()
+                .find(|name| {
+                    if let Some(guard) = ThreadDesktopGuard::attach(name) {
+                        guard
+                            .detach_and_close()
+                            .expect("initial probe CloseDesktop should succeed");
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .expect("expected at least one attachable desktop");
+
+            for iter in 0..20 {
+                let guard = ThreadDesktopGuard::attach(&target_name)
+                    .unwrap_or_else(|| panic!("attach failed on iteration {iter}"));
+                guard.detach_and_close().unwrap_or_else(|err| {
+                    panic!("CloseDesktop failed on iteration {iter} (expected 0 ERROR_BUSY): {err}")
+                });
+                let orig_after = unsafe { GetThreadDesktop(GetCurrentThreadId()) }
+                    .expect("thread desktop after detach");
+                assert_eq!(
+                    orig_after, orig_before,
+                    "thread desktop was not restored on iteration {iter}"
+                );
+            }
+
+            for iter in 0..20 {
+                {
+                    let _guard = ThreadDesktopGuard::attach(&target_name)
+                        .unwrap_or_else(|| panic!("drop-path attach failed on iteration {iter}"));
+                }
+                let orig_after = unsafe { GetThreadDesktop(GetCurrentThreadId()) }
+                    .expect("thread desktop after drop");
+                assert_eq!(
+                    orig_after, orig_before,
+                    "thread desktop was not restored after Drop on iteration {iter}"
+                );
+            }
+        });
+
+        handle.join().expect("desktop guard test thread panicked");
     }
 }

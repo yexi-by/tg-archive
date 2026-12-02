@@ -84,7 +84,7 @@ impl DiscoveryConfig {
     }
 }
 
-fn resolve_roaming_appdata_dir() -> Option<PathBuf> {
+pub fn resolve_roaming_appdata_dir() -> Option<PathBuf> {
     if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(appdata));
     }

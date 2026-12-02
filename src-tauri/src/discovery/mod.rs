@@ -16,7 +16,7 @@ pub use process_guard::{
 };
 pub use scanner::{
     DiscoveryConfig, DiscoveryProcessInfo, ResolvedProcessTarget, parse_workdir_from_args,
-    resolve_process_candidate, scan_clients, scan_with_store,
+    resolve_process_candidate, resolve_roaming_appdata_dir, scan_clients, scan_with_store,
 };
 
 /// Normalizes a filesystem path for display and storage:

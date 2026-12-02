@@ -114,8 +114,15 @@ export function ExportInspector() {
             id="max-file-size-input"
             type="number"
             min={0}
+            max={4294967295}
+            step={1}
             value={maxFileSizeMb}
-            onChange={(e) => setMaxFileSizeMb(Number(e.target.value))}
+            onChange={(e) => {
+              const n = Number(e.target.value);
+              setMaxFileSizeMb(
+                Number.isFinite(n) && n > 0 ? Math.min(4294967295, Math.trunc(n)) : 0,
+              );
+            }}
             disabled={exporting}
             className="w-full rounded-lg border px-2.5 py-1.5 text-xs tabular-nums"
             style={{

@@ -19,6 +19,7 @@ export function DialogListPane() {
   const customEndDate = useAppStore((s) => s.customEndDate);
   const selectedChatTypes = useAppStore((s) => s.selectedChatTypes);
   const selectedFolder = useAppStore((s) => s.selectedFolder);
+  const knownFolders = useAppStore((s) => s.knownFolders);
   const selectedTargets = useAppStore((s) => s.selectedTargets);
 
   const setKeyword = useAppStore((s) => s.setKeyword);
@@ -33,16 +34,21 @@ export function DialogListPane() {
   const parentRef = useRef<HTMLDivElement>(null);
 
   const availableFolders = useMemo(() => {
-    const set = new Set<string>();
+    const set = new Set<string>(knownFolders);
     for (const d of dialogs) {
       for (const f of d.folders) {
-        if (f.trim()) {
-          set.add(f);
+        const trimmed = f.trim();
+        if (trimmed) {
+          set.add(trimmed);
         }
       }
     }
+    const activeFolder = selectedFolder?.trim();
+    if (activeFolder) {
+      set.add(activeFolder);
+    }
     return Array.from(set).sort((a, b) => a.localeCompare(b, "zh-CN"));
-  }, [dialogs]);
+  }, [knownFolders, dialogs, selectedFolder]);
 
   const selectedCount = useMemo(
     () => Object.keys(selectedTargets).length,

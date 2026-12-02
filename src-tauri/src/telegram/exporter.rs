@@ -14,7 +14,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::db::Store;
-use crate::discovery::{AcquireOptions, ProcessGuard};
+use crate::discovery::{AcquireOptions, ProcessGuard, resolve_roaming_appdata_dir};
 use crate::error::{AppError, AppResult, sanitize_error_message};
 use crate::formatter::{
     AttachmentStatus, BundleAttachment, BundleConfig, BundleDialogData, BundleMessage,
@@ -279,12 +279,28 @@ fn plan_export_batches(store: &Store, req: &ExportTaskRequest) -> AppResult<Plan
     })
 }
 
+pub fn build_export_acquire_options(
+    client: &ClientWithAccounts,
+    force_close: bool,
+) -> AcquireOptions {
+    AcquireOptions {
+        client_id: client.id.clone(),
+        tdata_path: PathBuf::from(&client.tdata_path),
+        auto_restart: client.auto_restart_client,
+        force_close,
+        fallback_exe_path: client.exe_path.as_deref().map(PathBuf::from),
+        fallback_launch_args: client.launch_args.clone(),
+        appdata_dir: resolve_roaming_appdata_dir(),
+    }
+}
+
 /// Unlocks ALL involved `tdata` directories in memory BEFORE acquiring any `ClientSessionLease`
 /// so passcode errors or missing key files fail fast without closing running Telegram Desktop clients.
 async fn unlock_all_tdata_batches(
     batches: &mut [ClientBatch],
     passcode_vault: &PasscodeVault,
     cancel: &CancellationToken,
+    on_unlock_started: Option<&Arc<tokio::sync::Notify>>,
 ) -> AppResult<()> {
     for batch in batches.iter_mut() {
         if cancel.is_cancelled() {
@@ -293,8 +309,12 @@ async fn unlock_all_tdata_batches(
         let client_id = batch.client.id.clone();
         let tdata_path = PathBuf::from(&batch.client.tdata_path);
         let passcode = passcode_vault.get_passcode(&client_id);
+        let notify = on_unlock_started.map(Arc::clone);
 
         let join_handle = tokio::task::spawn_blocking(move || {
+            if let Some(n) = notify {
+                n.notify_one();
+            }
             load_tdata_sessions(
                 &client_id,
                 &tdata_path,
@@ -336,6 +356,18 @@ pub async fn export_batch(
     sink: &dyn ExportProgressSink,
     cancel: CancellationToken,
 ) -> AppResult<ExportRunSummary> {
+    export_batch_with_unlock_hook(store, passcode_vault, process_guard, req, sink, cancel, None).await
+}
+
+async fn export_batch_with_unlock_hook(
+    store: &Store,
+    passcode_vault: &PasscodeVault,
+    process_guard: &ProcessGuard,
+    req: &ExportTaskRequest,
+    sink: &dyn ExportProgressSink,
+    cancel: CancellationToken,
+    on_unlock_started: Option<Arc<tokio::sync::Notify>>,
+) -> AppResult<ExportRunSummary> {
     if cancel.is_cancelled() {
         return Err(AppError::Cancelled);
     }
@@ -365,7 +397,8 @@ pub async fn export_batch(
     let mut writer = ExportBundleWriter::new(bundle_config)?;
 
     // Fail-fast in-memory unlock BEFORE touching any running Telegram Desktop process.
-    unlock_all_tdata_batches(&mut batches, passcode_vault, &cancel).await?;
+    unlock_all_tdata_batches(&mut batches, passcode_vault, &cancel, on_unlock_started.as_ref())
+        .await?;
 
     writer.ensure_bundle_root_dir()?;
     let bundle_root_str = writer.bundle_root().to_string_lossy().into_owned();
@@ -403,15 +436,7 @@ pub async fn export_batch(
 
         let lease = match process_guard
             .acquire(
-                AcquireOptions {
-                    client_id: client_batch.client.id.clone(),
-                    tdata_path: PathBuf::from(&client_batch.client.tdata_path),
-                    auto_restart: client_batch.client.auto_restart_client,
-                    force_close: req.force_close_running,
-                    fallback_exe_path: client_batch.client.exe_path.as_deref().map(PathBuf::from),
-                    fallback_launch_args: client_batch.client.launch_args.clone(),
-                    appdata_dir: None,
-                },
+                build_export_acquire_options(&client_batch.client, req.force_close_running),
                 cancel.clone(),
             )
             .await
@@ -1800,7 +1825,7 @@ async fn collect_dialog_history<D: HistoryRpcDriver>(
     start_ts: Option<i64>,
     end_ts: Option<i64>,
     watermark_msg_id: Option<i32>,
-    progress_cb: Option<&dyn Fn(u64)>,
+    progress_cb: Option<&(dyn Fn(u64) + Send + Sync)>,
     cancel: &CancellationToken,
 ) -> AppResult<CollectedHistory> {
     if end_ts.is_some_and(|e| e < 0) {
@@ -2498,14 +2523,17 @@ fn default_ext_for_mime(mime_lower: &str, class: MediaClass) -> &'static str {
     }
 }
 
-pub(crate) fn is_complete_file_on_disk(path: &Path, expected_size: Option<u64>) -> bool {
+pub fn is_complete_file_on_disk(path: &Path, expected_size: Option<u64>) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() || meta.len() == 0 {
+    if !meta.is_file() {
         return false;
     }
-    expected_size.is_none_or(|exp| meta.len() == exp)
+    match expected_size {
+        Some(exp) => meta.len() == exp,
+        None => meta.len() > 0,
+    }
 }
 
 struct PendingMediaDownload {
@@ -2897,6 +2925,7 @@ mod tests {
     struct MockWindowCloser {
         wm_close_calls: AtomicUsize,
         alive_pids: Mutex<Vec<u32>>,
+        on_drained: Option<Arc<tokio::sync::Notify>>,
     }
 
     impl WindowCloser for MockWindowCloser {
@@ -2912,7 +2941,14 @@ mod tests {
         }
 
         fn is_pid_alive(&self, pid: u32) -> bool {
-            self.alive_pids.lock().unwrap().contains(&pid)
+            let alive = self.alive_pids.lock().unwrap().contains(&pid);
+            if !alive
+                && self.wm_close_calls.load(Ordering::SeqCst) > 0
+                && let Some(notify) = &self.on_drained
+            {
+                notify.notify_one();
+            }
+            alive
         }
     }
 
@@ -3107,6 +3143,7 @@ mod tests {
         let closer = Arc::new(MockWindowCloser {
             wm_close_calls: AtomicUsize::new(0),
             alive_pids: Mutex::new(vec![9991]),
+            ..Default::default()
         });
         let launcher = Arc::new(MockLauncher::default());
         let guard = ProcessGuard::with_deps(
@@ -3780,13 +3817,25 @@ mod tests {
             Err("non_downloadable")
         );
 
+        assert_eq!(
+            should_download_media(MediaPolicy::All, MediaClass::DocumentFile, Some(0), 10),
+            Ok(())
+        );
+        assert_eq!(
+            should_download_media(MediaPolicy::MetadataOnly, MediaClass::DocumentFile, Some(0), 10),
+            Err("metadata_only")
+        );
+
         let temp = TempDir::new().expect("temp");
         let existing_file = temp.path().join("10_notes.pdf");
         fs::write(&existing_file, b"123456").unwrap();
         assert!(is_complete_file_on_disk(&existing_file, Some(6)));
+        assert!(!is_complete_file_on_disk(&existing_file, Some(0)));
         assert!(!is_complete_file_on_disk(&existing_file, Some(999)));
         let empty_file = temp.path().join("empty.pdf");
         fs::write(&empty_file, b"").unwrap();
+        assert!(is_complete_file_on_disk(&empty_file, Some(0)));
+        assert!(!is_complete_file_on_disk(&empty_file, Some(6)));
         assert!(!is_complete_file_on_disk(&empty_file, None));
     }
 
@@ -3829,9 +3878,11 @@ mod tests {
         let inspector = Arc::new(MockInspector {
             processes: Mutex::new(vec![proc_info]),
         });
+        let drained_notify = Arc::new(tokio::sync::Notify::new());
         let closer = Arc::new(MockWindowCloser {
             wm_close_calls: AtomicUsize::new(0),
             alive_pids: Mutex::new(vec![8881]),
+            on_drained: Some(Arc::clone(&drained_notify)),
         });
         let launcher = Arc::new(MockLauncher::default());
         let guard = ProcessGuard::with_deps(
@@ -3866,8 +3917,9 @@ mod tests {
 
         let cancel = CancellationToken::new();
         let cancel_clone = cancel.clone();
+        let notify_waiter = Arc::clone(&drained_notify);
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            notify_waiter.notified().await;
             cancel_clone.cancel();
         });
 
@@ -4053,6 +4105,7 @@ mod tests {
         let closer = Arc::new(MockWindowCloser {
             wm_close_calls: AtomicUsize::new(0),
             alive_pids: Mutex::new(vec![7771]),
+            ..Default::default()
         });
         let launcher = Arc::new(MockLauncher::default());
         let guard = ProcessGuard::with_deps(
@@ -4083,16 +4136,27 @@ mod tests {
             force_close_running: true,
         };
 
+        let unlock_notify = Arc::new(tokio::sync::Notify::new());
+        let unlock_waiter = Arc::clone(&unlock_notify);
         let cancel = CancellationToken::new();
         let cancel_clone = cancel.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            unlock_waiter.notified().await;
             cancel_clone.cancel();
         });
 
         let sink = VecExportProgressSink::new();
         let started = Instant::now();
-        let res = export_batch(&store, &vault, &guard, &req, &sink, cancel).await;
+        let res = export_batch_with_unlock_hook(
+            &store,
+            &vault,
+            &guard,
+            &req,
+            &sink,
+            cancel,
+            Some(unlock_notify),
+        )
+        .await;
         let elapsed = started.elapsed();
 
         assert!(matches!(res, Err(AppError::Cancelled)), "res={res:?}");
@@ -4111,6 +4175,7 @@ mod tests {
         fail_doc_id: Option<i64>,
         delay: Duration,
         payload_size: usize,
+        on_part_written: Option<Arc<tokio::sync::Notify>>,
     }
 
     struct ActiveGuard<'a>(&'a AtomicUsize);
@@ -4139,6 +4204,9 @@ mod tests {
             tokio::fs::write(part_path, vec![b'P'; self.payload_size])
                 .await
                 .map_err(|e| e.to_string())?;
+            if let Some(notify) = &self.on_part_written {
+                notify.notify_one();
+            }
 
             if !self.delay.is_zero() {
                 tokio::time::sleep(self.delay).await;
@@ -4299,6 +4367,7 @@ mod tests {
             fail_doc_id: Some(2),
             delay: Duration::from_millis(45),
             payload_size: 24,
+            on_part_written: None,
         });
         let sem = Arc::new(Semaphore::new(DEFAULT_MEDIA_CONCURRENCY));
         let state = RunAccumulator {
@@ -4378,6 +4447,7 @@ mod tests {
         // Part B: mid-flight cancellation removes all .part files cleanly
         let cancel_dir = temp.path().join("cancel_media_dir");
         fs::create_dir_all(&cancel_dir).unwrap();
+        let part_written_notify = Arc::new(tokio::sync::Notify::new());
         let slow_downloader = Arc::new(MockMediaDownloader {
             active: AtomicUsize::new(0),
             max_observed: AtomicUsize::new(0),
@@ -4385,6 +4455,7 @@ mod tests {
             fail_doc_id: None,
             delay: Duration::from_millis(400),
             payload_size: 16,
+            on_part_written: Some(Arc::clone(&part_written_notify)),
         });
         let jobs: Vec<PendingMediaDownload> = (0..4)
             .map(|idx| {
@@ -4403,8 +4474,9 @@ mod tests {
 
         let cancel_media = CancellationToken::new();
         let cancel_media_clone = cancel_media.clone();
+        let part_waiter = Arc::clone(&part_written_notify);
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(60)).await;
+            part_waiter.notified().await;
             cancel_media_clone.cancel();
         });
         let cancel_sem = Arc::new(Semaphore::new(DEFAULT_MEDIA_CONCURRENCY));
@@ -4501,6 +4573,7 @@ mod tests {
         let closer = Arc::new(MockWindowCloser {
             wm_close_calls: AtomicUsize::new(0),
             alive_pids: Mutex::new(vec![6661]),
+            ..Default::default()
         });
         let launcher = Arc::new(MockLauncher::default());
         let guard = ProcessGuard::with_deps(
@@ -4546,5 +4619,526 @@ mod tests {
             0,
             "must not leave empty bundle dir behind"
         );
+    }
+
+    #[test]
+    fn build_export_acquire_options_populates_roaming_appdata_dir() {
+        let client = ClientWithAccounts {
+            id: "c_default".to_string(),
+            display_name: "Desktop".to_string(),
+            tdata_path: r"D:\synthetic\Roaming\Telegram Desktop\tdata".to_string(),
+            exe_path: Some(r"D:\synthetic\ProgramFiles\Telegram Desktop\Telegram.exe".to_string()),
+            launch_args: Vec::new(),
+            proxy: ProxyConfig::default(),
+            auto_restart_client: false,
+            running_pid: None,
+            passcode_locked: false,
+            passcode_unlocked: false,
+            accounts: Vec::new(),
+        };
+        let opts = build_export_acquire_options(&client, true);
+        assert_eq!(opts.appdata_dir, resolve_roaming_appdata_dir());
+        assert!(opts.force_close);
+        if cfg!(windows) {
+            assert!(opts.appdata_dir.is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn zero_message_date_range_does_not_advance_watermark() {
+        let store = Store::open_in_memory().expect("open store");
+        let tdata_dir = SyntheticTdataBuilder::new()
+            .add_account(0, 2, 100_001, [0x21u8; 256])
+            .build();
+        seed_store_client(&store, "c_empty", tdata_dir.path(), &[100_001]);
+
+        let slot = store.list_clients().unwrap()[0].accounts[0].clone();
+        let dialog = DialogItem {
+            account_id: slot.id.clone(),
+            peer_id: -1_000_555_001,
+            title: "零消息区间群".to_string(),
+            username: Some("empty_range_group".to_string()),
+            chat_type: ChatType::Supergroup,
+            folders: Vec::new(),
+            last_message_at: 2_000,
+            last_message_preview: String::new(),
+            unread_count: 0,
+            synced_at: 2_000,
+        };
+        store
+            .upsert_watermark(&ExportWatermark {
+                account_id: slot.id.clone(),
+                peer_id: dialog.peer_id,
+                last_exported_msg_id: 120,
+                last_exported_ts: 1_500,
+                updated_at: 1_501,
+            })
+            .expect("seed existing watermark");
+
+        let mut pages = HashMap::new();
+        pages.insert(
+            0,
+            Ok(tl::enums::messages::Messages::Messages(
+                tl::types::messages::Messages {
+                    messages: vec![make_raw_msg(
+                        150,
+                        1_700, // Below start_ts = 1800 -> zero messages in [1800, 1900]
+                        Some(100_002),
+                        false,
+                        false,
+                        None,
+                        "早于区间",
+                        None,
+                        None,
+                        None,
+                    )],
+                    topics: Vec::new(),
+                    chats: Vec::new(),
+                    users: Vec::new(),
+                },
+            )),
+        );
+        let driver = MockDriver {
+            init_result: Ok(9001),
+            history_pages: Mutex::new(Vec::new()),
+            pages_by_offset: pages,
+            reject_takeout_on_offset: None,
+            replies_map: HashMap::new(),
+            finish_called: AtomicBool::new(false),
+            delay_per_page: Duration::ZERO,
+        };
+        let downloader = Arc::new(MockMediaDownloader {
+            active: AtomicUsize::new(0),
+            max_observed: AtomicUsize::new(0),
+            invoked_doc_ids: Mutex::new(Vec::new()),
+            fail_doc_id: None,
+            delay: Duration::ZERO,
+            payload_size: 0,
+            on_part_written: None,
+        });
+        let out_dir = TempDir::new().expect("out dir");
+        let req = ExportTaskRequest {
+            targets: vec![ExportTarget {
+                account_id: slot.id.clone(),
+                peer_id: dialog.peer_id,
+            }],
+            start_ts: Some(1_800),
+            end_ts: Some(1_900),
+            incremental: true,
+            media_policy: MediaPolicy::MetadataOnly,
+            max_file_size_mb: 0,
+            export_markdown: true,
+            export_jsonl: true,
+            output_dir: out_dir.path().to_string_lossy().into_owned(),
+            timezone_offset_minutes: 0,
+            force_close_running: false,
+        };
+        let mut writer = ExportBundleWriter::new(BundleConfig {
+            run_id: "run_zero_range".to_string(),
+            started_at: 2_000,
+            start_ts: req.start_ts,
+            end_ts: req.end_ts,
+            incremental: true,
+            media_policy: MediaPolicy::MetadataOnly,
+            max_file_size_mb: 0,
+            export_markdown: true,
+            export_jsonl: true,
+            output_dir: out_dir.path().to_path_buf(),
+            timezone_offset_minutes: 0,
+        })
+        .expect("writer");
+        writer.ensure_bundle_root_dir().unwrap();
+        let layout = writer.allocate_dialog_layout(&slot, &dialog).unwrap();
+        let cancel = CancellationToken::new();
+        let mut takeout = TakeoutSession::init(&driver, &cancel).await.unwrap();
+        let peer_info = ResolvedTargetPeer {
+            peer_ref: PeerId::channel_unchecked(555_001).to_ambient_ref(),
+            dialog: dialog.clone(),
+        };
+        let state = RunAccumulator {
+            run_id: "run_zero_range".to_string(),
+            started_at: 2_000,
+            bundle_root_str: out_dir.path().to_string_lossy().into_owned(),
+            total_dialogs: 1,
+            exported_dialogs: 0,
+            failed_dialogs: 0,
+            total_messages: 0,
+            total_media: 0,
+            dialog_index: 0,
+            errors: Vec::new(),
+            cancelled: false,
+        };
+
+        let (msgs, media) = export_single_dialog(
+            &store,
+            &driver,
+            &downloader,
+            &mut takeout,
+            &slot,
+            &peer_info,
+            &req,
+            &layout,
+            &Arc::new(Semaphore::new(2)),
+            &mut writer,
+            &state,
+            &VecExportProgressSink::new(),
+            &cancel,
+        )
+        .await
+        .expect("0-message range completes cleanly");
+        assert_eq!(msgs, 0);
+        assert_eq!(media, 0);
+
+        let wm = store
+            .get_watermark(&slot.id, dialog.peer_id)
+            .unwrap()
+            .expect("existing watermark remains");
+        assert_eq!(wm.last_exported_msg_id, 120);
+        assert_eq!(wm.last_exported_ts, 1_500);
+    }
+
+    #[tokio::test]
+    async fn missing_reply_and_deleted_sender_degrade_without_panic() {
+        let slot = AccountSlot {
+            id: "c_edge:100001".to_string(),
+            client_id: "c_edge".to_string(),
+            slot_index: 0,
+            user_id: 100_001,
+            dc_id: 2,
+            display_name: Some("Alice".to_string()),
+            username: Some("alice_dev".to_string()),
+            phone_masked: None,
+            last_synced_at: None,
+        };
+        let dialog = DialogItem {
+            account_id: slot.id.clone(),
+            peer_id: -1_000_777_001,
+            title: "边界讨论群".to_string(),
+            username: None,
+            chat_type: ChatType::PrivateGroup,
+            folders: Vec::new(),
+            last_message_at: 2_000,
+            last_message_preview: String::new(),
+            unread_count: 0,
+            synced_at: 2_000,
+        };
+
+        let mut pages = HashMap::new();
+        pages.insert(
+            0,
+            Ok(tl::enums::messages::Messages::Messages(
+                tl::types::messages::Messages {
+                    messages: vec![
+                        make_raw_msg(
+                            12,
+                            1_975,
+                            Some(999_999), // user absent from users vec
+                            false,
+                            false,
+                            None,
+                            "未在用户列表中的发送者",
+                            Some(11),
+                            None,
+                            None,
+                        ),
+                        make_raw_msg(
+                            11,
+                            1_950,
+                            Some(888_888), // User::Empty (deleted account)
+                            false,
+                            false,
+                            None,
+                            "已注销账号消息",
+                            Some(10),
+                            None,
+                            None,
+                        ),
+                        make_raw_msg(
+                            10,
+                            1_900,
+                            None, // missing / anonymous sender in group
+                            false,
+                            false,
+                            None,
+                            "匿名或已注销发送者消息",
+                            Some(9_999), // reply target missing
+                            None,
+                            None,
+                        ),
+                    ],
+                    topics: Vec::new(),
+                    chats: Vec::new(),
+                    users: vec![tl::enums::User::Empty(tl::types::UserEmpty { id: 888_888 })],
+                },
+            )),
+        );
+        let driver = MockDriver {
+            init_result: Ok(7001),
+            history_pages: Mutex::new(Vec::new()),
+            pages_by_offset: pages,
+            reject_takeout_on_offset: None,
+            replies_map: HashMap::new(),
+            finish_called: AtomicBool::new(false),
+            delay_per_page: Duration::ZERO,
+        };
+        let cancel = CancellationToken::new();
+        let mut takeout = TakeoutSession::init(&driver, &cancel).await.unwrap();
+        let history = collect_dialog_history(
+            &driver,
+            &mut takeout,
+            &slot,
+            &dialog,
+            PeerId::channel_unchecked(777_001).to_ambient_ref(),
+            None,
+            None,
+            None,
+            None,
+            &cancel,
+        )
+        .await
+        .expect("collect history gracefully");
+
+        assert_eq!(history.messages.len(), 3);
+        assert_eq!(history.messages[0].bundle.msg_id, 10);
+        assert_eq!(history.messages[0].bundle.sender_id, Some(-1_000_777_001));
+        assert_eq!(
+            history.messages[0].bundle.sender_name.as_deref(),
+            Some("边界讨论群")
+        );
+        assert_eq!(history.messages[0].bundle.reply_to_msg_id, Some(9_999));
+        assert_eq!(history.messages[0].bundle.reply_snippet, None);
+
+        assert_eq!(history.messages[1].bundle.msg_id, 11);
+        assert_eq!(history.messages[1].bundle.sender_id, Some(888_888));
+        assert_eq!(
+            history.messages[1].bundle.sender_name.as_deref(),
+            Some("User 888888")
+        );
+        assert_eq!(
+            history.messages[1].bundle.reply_snippet.as_deref(),
+            Some("匿名或已注销发送者消息")
+        );
+
+        assert_eq!(history.messages[2].bundle.msg_id, 12);
+        assert_eq!(history.messages[2].bundle.sender_id, Some(999_999));
+        assert_eq!(
+            history.messages[2].bundle.sender_name.as_deref(),
+            Some("Peer 999999")
+        );
+        assert_eq!(
+            history.messages[2].bundle.reply_snippet.as_deref(),
+            Some("已注销账号消息")
+        );
+    }
+
+    #[test]
+    fn media_u64_byte_limit_bva_avoids_u32_overflow() {
+        let four_gib: u64 = 4_096_u64 * 1024 * 1024;
+        assert_eq!(
+            should_download_media(MediaPolicy::All, MediaClass::DocumentFile, Some(four_gib), 4096),
+            Ok(())
+        );
+        assert_eq!(
+            should_download_media(
+                MediaPolicy::All,
+                MediaClass::DocumentFile,
+                Some(four_gib + 1),
+                4096
+            ),
+            Err("exceeds_max_file_size")
+        );
+        let ten_mb: u64 = 10_u64 * 1024 * 1024;
+        assert_eq!(
+            should_download_media(
+                MediaPolicy::DocumentsAndImages,
+                MediaClass::Photo,
+                Some(ten_mb),
+                10
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            should_download_media(
+                MediaPolicy::DocumentsAndImages,
+                MediaClass::Photo,
+                Some(ten_mb + 1),
+                10
+            ),
+            Err("exceeds_max_file_size")
+        );
+    }
+
+    #[tokio::test]
+    async fn notify_one_barrier_preserves_wakeup_when_signaled_before_waiter_is_polled() {
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let waiter_notify = Arc::clone(&notify);
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+
+        // Spawn the waiter on the current_thread runtime without yielding first.
+        let waiter_handle = tokio::spawn(async move {
+            waiter_notify.notified().await;
+            cancel_clone.cancel();
+        });
+
+        // Signal from a blocking OS thread and wait for the blocking thread to finish
+        // BEFORE the current_thread runtime ever polls `waiter_handle`.
+        let signal_notify = Arc::clone(&notify);
+        tokio::task::spawn_blocking(move || {
+            signal_notify.notify_one();
+        })
+        .await
+        .expect("blocking signal task");
+
+        tokio::time::timeout(Duration::from_secs(1), waiter_handle)
+            .await
+            .expect("notify_one stored permit must prevent lost wakeup")
+            .expect("waiter task join");
+        assert!(cancel.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn duplicate_media_filenames_deduplicated_inside_media_dir() {
+        let store = Store::open_in_memory().expect("open store");
+        let temp = TempDir::new().expect("temp");
+        seed_store_client(&store, "c_dup", temp.path(), &[100_001]);
+        let slot = AccountSlot {
+            id: "c_dup:100001".to_string(),
+            client_id: "c_dup".to_string(),
+            slot_index: 0,
+            user_id: 100_001,
+            dc_id: 2,
+            display_name: Some("Alice".to_string()),
+            username: Some("alice".to_string()),
+            phone_masked: None,
+            last_synced_at: None,
+        };
+        let dialog = DialogItem {
+            account_id: slot.id.clone(),
+            peer_id: -1_000_000_009_002,
+            title: "项目讨论群".to_string(),
+            username: Some("project_chat".to_string()),
+            chat_type: ChatType::Supergroup,
+            folders: Vec::new(),
+            last_message_at: 2_000,
+            last_message_preview: String::new(),
+            unread_count: 0,
+            synced_at: 2_000,
+        };
+
+        let mut pages = HashMap::new();
+        pages.insert(
+            0,
+            Ok(tl::enums::messages::Messages::Messages(
+                tl::types::messages::Messages {
+                    messages: vec![
+                        make_raw_msg_with_media(12, 1_902, "dup2", make_raw_doc_media(2, "REPORT.pdf", 12)),
+                        make_raw_msg_with_media(11, 1_901, "dup1", make_raw_doc_media(1, "report.pdf", 12)),
+                    ],
+                    topics: Vec::new(),
+                    chats: Vec::new(),
+                    users: vec![make_tl_user(100_002, "Bob", Some("bob_dev"))],
+                },
+            )),
+        );
+        let driver = MockDriver {
+            init_result: Ok(77),
+            history_pages: Mutex::new(Vec::new()),
+            pages_by_offset: pages,
+            reject_takeout_on_offset: None,
+            replies_map: HashMap::new(),
+            finish_called: AtomicBool::new(false),
+            delay_per_page: Duration::ZERO,
+        };
+        let cancel = CancellationToken::new();
+        let mut takeout = TakeoutSession::init(&driver, &cancel).await.unwrap();
+        let req = ExportTaskRequest {
+            targets: vec![ExportTarget {
+                account_id: slot.id.clone(),
+                peer_id: dialog.peer_id,
+            }],
+            start_ts: None,
+            end_ts: None,
+            incremental: false,
+            media_policy: MediaPolicy::DocumentsAndImages,
+            max_file_size_mb: 10,
+            export_markdown: true,
+            export_jsonl: true,
+            output_dir: temp.path().to_string_lossy().into_owned(),
+            timezone_offset_minutes: 480,
+            force_close_running: false,
+        };
+        let bundle_config = BundleConfig {
+            run_id: "run_dup_media".to_string(),
+            started_at: 1_733_050_000,
+            start_ts: None,
+            end_ts: None,
+            incremental: false,
+            media_policy: MediaPolicy::DocumentsAndImages,
+            max_file_size_mb: 10,
+            export_markdown: true,
+            export_jsonl: true,
+            output_dir: temp.path().to_path_buf(),
+            timezone_offset_minutes: 480,
+        };
+        let mut writer = ExportBundleWriter::new(bundle_config).expect("writer");
+        let layout = writer.allocate_dialog_layout(&slot, &dialog).expect("layout");
+        let downloader = Arc::new(MockMediaDownloader {
+            active: AtomicUsize::new(0),
+            max_observed: AtomicUsize::new(0),
+            invoked_doc_ids: Mutex::new(Vec::new()),
+            fail_doc_id: None,
+            delay: Duration::ZERO,
+            payload_size: 12,
+            on_part_written: None,
+        });
+        let sem = Arc::new(Semaphore::new(DEFAULT_MEDIA_CONCURRENCY));
+        let state = RunAccumulator {
+            run_id: "run_dup_media".to_string(),
+            started_at: 1_733_050_000,
+            bundle_root_str: writer.bundle_root().to_string_lossy().into_owned(),
+            total_dialogs: 1,
+            exported_dialogs: 0,
+            failed_dialogs: 0,
+            total_messages: 0,
+            total_media: 0,
+            dialog_index: 1,
+            errors: Vec::new(),
+            cancelled: false,
+        };
+        let sink = VecExportProgressSink::new();
+        let peer_info = ResolvedTargetPeer {
+            peer_ref: PeerId::channel_unchecked(9002).to_ambient_ref(),
+            dialog: dialog.clone(),
+        };
+
+        let (exported_msgs, downloaded_media) = export_single_dialog(
+            &store,
+            &driver,
+            &downloader,
+            &mut takeout,
+            &slot,
+            &peer_info,
+            &req,
+            &layout,
+            &sem,
+            &mut writer,
+            &state,
+            &sink,
+            &cancel,
+        )
+        .await
+        .expect("export duplicate filenames");
+
+        assert_eq!(exported_msgs, 2);
+        assert_eq!(downloaded_media, 2);
+        let files: Vec<String> = fs::read_dir(&layout.media_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(files.len(), 2);
+        assert!(files.contains(&"11_report.pdf".to_string()));
+        assert!(files.contains(&"12_REPORT.pdf".to_string()));
     }
 }

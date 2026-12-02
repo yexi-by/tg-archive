@@ -13,7 +13,13 @@ use crate::models::{
     ExportWatermark, ProxyConfig, ProxyMode, ScanRoot,
 };
 
-const CURRENT_SCHEMA_VERSION: i32 = 1;
+const CURRENT_SCHEMA_VERSION: i32 = 2;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedDialogRecord {
+    pub item: DialogItem,
+    pub probed_message_at: Option<i64>,
+}
 
 pub fn default_db_path() -> AppResult<PathBuf> {
     if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA")
@@ -96,6 +102,25 @@ impl Store {
             .map_err(|_| AppError::Internal("database mutex poisoned".to_string()))
     }
 
+    fn ensure_dialogs_probed_column_and_index(tx: &rusqlite::Transaction<'_>) -> AppResult<()> {
+        let has_probed_col: bool = {
+            let mut stmt = tx.prepare("PRAGMA table_info(dialogs_cache);")?;
+            let cols = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<Result<Vec<_>, _>>()?;
+            cols.iter().any(|c| c == "probed_message_at")
+        };
+        if !has_probed_col {
+            tx.execute_batch("ALTER TABLE dialogs_cache ADD COLUMN probed_message_at INTEGER;")?;
+        }
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_dialogs_probed_msg
+                ON dialogs_cache(probed_message_at DESC)
+                WHERE probed_message_at IS NOT NULL;",
+        )?;
+        Ok(())
+    }
+
     fn migrate(&self) -> AppResult<()> {
         let mut conn = self.lock_conn()?;
         conn.execute_batch(
@@ -144,6 +169,7 @@ impl Store {
                     chat_type TEXT NOT NULL,
                     folders_json TEXT NOT NULL,
                     last_message_at INTEGER NOT NULL,
+                    probed_message_at INTEGER,
                     last_message_preview TEXT NOT NULL,
                     unread_count INTEGER NOT NULL,
                     synced_at INTEGER NOT NULL,
@@ -187,9 +213,11 @@ impl Store {
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     path TEXT NOT NULL UNIQUE,
                     created_at INTEGER NOT NULL
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_dialogs_account_last_msg
+                );",
+            )?;
+            Self::ensure_dialogs_probed_column_and_index(&tx)?;
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_dialogs_account_last_msg
                     ON dialogs_cache(account_id, last_message_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_dialogs_last_msg
                     ON dialogs_cache(last_message_at DESC);
@@ -205,8 +233,17 @@ impl Store {
                     ON export_runs(started_at DESC);
 
                 INSERT OR IGNORE INTO schema_migrations (version, applied_at)
-                    VALUES (1, unixepoch());
-                PRAGMA user_version = 1;",
+                    VALUES (1, unixepoch()), (2, unixepoch());
+                PRAGMA user_version = 2;",
+            )?;
+            tx.commit()?;
+        } else if current_version < 2 {
+            let tx = conn.transaction()?;
+            Self::ensure_dialogs_probed_column_and_index(&tx)?;
+            tx.execute_batch(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at)
+                    VALUES (2, unixepoch());
+                 PRAGMA user_version = 2;",
             )?;
             tx.commit()?;
         } else if current_version != CURRENT_SCHEMA_VERSION {
@@ -482,6 +519,31 @@ impl Store {
     }
 
     pub fn replace_account_dialogs(&self, account_id: &str, dialogs: &[DialogItem]) -> AppResult<()> {
+        self.replace_account_dialogs_inner(
+            account_id,
+            dialogs.iter().map(|item| (item, None)),
+        )
+    }
+
+    pub fn replace_account_dialogs_with_probes(
+        &self,
+        account_id: &str,
+        dialogs: &[CachedDialogRecord],
+    ) -> AppResult<()> {
+        self.replace_account_dialogs_inner(
+            account_id,
+            dialogs.iter().map(|rec| (&rec.item, rec.probed_message_at)),
+        )
+    }
+
+    fn replace_account_dialogs_inner<'a, I>(
+        &self,
+        account_id: &str,
+        dialogs: I,
+    ) -> AppResult<()>
+    where
+        I: IntoIterator<Item = (&'a DialogItem, Option<i64>)>,
+    {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction()?;
 
@@ -496,9 +558,9 @@ impl Store {
             let mut dialog_stmt = tx.prepare(
                 "INSERT INTO dialogs_cache (
                     account_id, peer_id, title, title_lower, username, username_lower,
-                    chat_type, folders_json, last_message_at, last_message_preview,
-                    unread_count, synced_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    chat_type, folders_json, last_message_at, probed_message_at,
+                    last_message_preview, unread_count, synced_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             )?;
 
             let mut folder_stmt = tx.prepare(
@@ -506,7 +568,7 @@ impl Store {
                  VALUES (?1, ?2, ?3)",
             )?;
 
-            for dialog in dialogs {
+            for (dialog, probed_message_at) in dialogs {
                 let title_lower = dialog.title.to_lowercase();
                 let username_lower = dialog.username.as_deref().map(str::to_lowercase);
                 let folders_json = serde_json::to_string(&dialog.folders)?;
@@ -521,6 +583,7 @@ impl Store {
                     dialog.chat_type.as_str(),
                     folders_json,
                     dialog.last_message_at,
+                    probed_message_at,
                     dialog.last_message_preview,
                     dialog.unread_count,
                     dialog.synced_at,
@@ -575,14 +638,33 @@ impl Store {
             }
         }
 
-        if let Some(start_ts) = filter.start_ts {
-            sql.push_str(" AND d.last_message_at >= ?");
-            params.push(Value::Integer(start_ts));
-        }
+        if filter.start_ts.is_some() || filter.end_ts.is_some() {
+            let mut last_clauses = Vec::with_capacity(2);
+            let mut probed_clauses = Vec::with_capacity(2);
+            let mut last_params: Vec<Value> = Vec::with_capacity(2);
+            let mut probed_params: Vec<Value> = Vec::with_capacity(2);
 
-        if let Some(end_ts) = filter.end_ts {
-            sql.push_str(" AND d.last_message_at <= ?");
-            params.push(Value::Integer(end_ts));
+            if let Some(start_ts) = filter.start_ts {
+                last_clauses.push("d.last_message_at >= ?");
+                last_params.push(Value::Integer(start_ts));
+                probed_clauses.push("d.probed_message_at >= ?");
+                probed_params.push(Value::Integer(start_ts));
+            }
+
+            if let Some(end_ts) = filter.end_ts {
+                last_clauses.push("d.last_message_at <= ?");
+                last_params.push(Value::Integer(end_ts));
+                probed_clauses.push("d.probed_message_at <= ?");
+                probed_params.push(Value::Integer(end_ts));
+            }
+
+            sql.push_str(&format!(
+                " AND (({}) OR (d.probed_message_at IS NOT NULL AND {}))",
+                last_clauses.join(" AND "),
+                probed_clauses.join(" AND "),
+            ));
+            params.extend(last_params);
+            params.extend(probed_params);
         }
 
         if !filter.chat_types.is_empty() {
@@ -957,7 +1039,7 @@ mod tests {
         let version: i32 = conn
             .query_row("PRAGMA user_version;", [], |row| row.get(0))
             .expect("query user_version");
-        assert_eq!(version, 1);
+        assert_eq!(version, CURRENT_SCHEMA_VERSION);
 
         let tables = [
             "clients",
@@ -1430,5 +1512,340 @@ mod tests {
         };
         let err = store.update_account_profile(&missing).unwrap_err();
         assert!(matches!(err, AppError::NotFound(_)));
+    }
+
+    #[test]
+    fn v1_database_migrates_cleanly_to_v2_and_preserves_dialogs() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let db_path = temp.path().join("legacy_v1.db");
+
+        {
+            let conn = Connection::open(&db_path).expect("open raw v1 db");
+            conn.execute_batch(
+                "CREATE TABLE clients (
+                    id TEXT PRIMARY KEY,
+                    display_name TEXT NOT NULL,
+                    tdata_path TEXT NOT NULL UNIQUE,
+                    exe_path TEXT,
+                    launch_args_json TEXT NOT NULL,
+                    proxy_mode TEXT NOT NULL,
+                    proxy_custom_url TEXT,
+                    auto_restart_client INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                CREATE TABLE accounts (
+                    id TEXT PRIMARY KEY,
+                    client_id TEXT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+                    slot_index INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    dc_id INTEGER NOT NULL,
+                    display_name TEXT,
+                    username TEXT,
+                    phone_masked TEXT,
+                    last_synced_at INTEGER,
+                    UNIQUE(client_id, slot_index)
+                );
+                CREATE TABLE dialogs_cache (
+                    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                    peer_id INTEGER NOT NULL,
+                    title TEXT NOT NULL,
+                    title_lower TEXT NOT NULL,
+                    username TEXT,
+                    username_lower TEXT,
+                    chat_type TEXT NOT NULL,
+                    folders_json TEXT NOT NULL,
+                    last_message_at INTEGER NOT NULL,
+                    last_message_preview TEXT NOT NULL,
+                    unread_count INTEGER NOT NULL,
+                    synced_at INTEGER NOT NULL,
+                    PRIMARY KEY (account_id, peer_id)
+                );
+                CREATE TABLE dialog_folders (
+                    account_id TEXT NOT NULL,
+                    peer_id INTEGER NOT NULL,
+                    folder_name TEXT NOT NULL,
+                    PRIMARY KEY (account_id, peer_id, folder_name)
+                );
+                CREATE TABLE export_watermarks (
+                    account_id TEXT NOT NULL,
+                    peer_id INTEGER NOT NULL,
+                    last_exported_msg_id INTEGER NOT NULL,
+                    last_exported_ts INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (account_id, peer_id)
+                );
+                CREATE TABLE export_runs (
+                    run_id TEXT PRIMARY KEY,
+                    started_at INTEGER NOT NULL,
+                    finished_at INTEGER NOT NULL,
+                    output_dir TEXT NOT NULL,
+                    total_dialogs INTEGER NOT NULL,
+                    exported_dialogs INTEGER NOT NULL,
+                    failed_dialogs INTEGER NOT NULL,
+                    total_messages INTEGER NOT NULL,
+                    total_media INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    errors_json TEXT NOT NULL
+                );
+                CREATE TABLE scan_roots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    path TEXT NOT NULL UNIQUE,
+                    created_at INTEGER NOT NULL
+                );
+                INSERT INTO clients VALUES ('c1', 'Legacy', 'portable/tdata', NULL, '[]', 'system', NULL, 1, 1700000000);
+                INSERT INTO accounts VALUES ('acc_1', 'c1', 0, 10001, 2, 'Alice', 'alice', NULL, 1700000000);
+                INSERT INTO dialogs_cache VALUES ('acc_1', 7001, '项目讨论群', '项目讨论群', 'proj', 'proj', 'supergroup', '[]', 1700000500, 'hi', 0, 1700000600);
+                PRAGMA user_version = 1;",
+            )
+            .expect("seed v1 db");
+        }
+
+        let store = Store::open(&db_path).expect("migrate v1 to v2");
+        let version: i32 = store
+            .lock_conn()
+            .unwrap()
+            .query_row("PRAGMA user_version;", [], |row| row.get(0))
+            .expect("query user_version");
+        assert_eq!(version, CURRENT_SCHEMA_VERSION);
+
+        let dialogs = store
+            .query_dialogs(&DialogQueryFilter {
+                start_ts: Some(1_700_000_000),
+                end_ts: Some(1_700_001_000),
+                ..DialogQueryFilter::default()
+            })
+            .expect("query migrated dialogs");
+        assert_eq!(dialogs.len(), 1);
+        assert_eq!(dialogs[0].peer_id, 7001);
+        assert_eq!(dialogs[0].title, "项目讨论群");
+    }
+
+    #[test]
+    fn probed_message_at_keeps_boundary_probed_dialogs_visible_while_preserving_bva() {
+        let store = Store::open_in_memory().expect("open store");
+        store
+            .upsert_clients(&[sample_client("c1", "portable/tdata")])
+            .expect("upsert client");
+        store
+            .upsert_accounts("c1", &[sample_account("acc_1", "c1", 0, 10001)])
+            .expect("upsert account");
+
+        let start_ts = 1_764_500_000_i64;
+        let end_ts = 1_764_547_200_i64;
+        let probed_ts = 1_764_520_000_i64;
+
+        let records = vec![
+            CachedDialogRecord {
+                item: sample_dialog(
+                    "acc_1",
+                    101,
+                    "区间内普通会话",
+                    ChatType::PrivateGroup,
+                    vec!["项目协作"],
+                    1_764_510_000,
+                ),
+                probed_message_at: None,
+            },
+            CachedDialogRecord {
+                item: sample_dialog(
+                    "acc_1",
+                    102,
+                    "边界后活跃会话",
+                    ChatType::Channel,
+                    vec!["项目协作"],
+                    end_ts + 7200,
+                ),
+                probed_message_at: Some(probed_ts),
+            },
+            CachedDialogRecord {
+                item: sample_dialog(
+                    "acc_1",
+                    103,
+                    "边界后未探针会话",
+                    ChatType::Channel,
+                    vec!["项目协作"],
+                    end_ts + 7200,
+                ),
+                probed_message_at: None,
+            },
+        ];
+
+        store
+            .replace_account_dialogs_with_probes("acc_1", &records)
+            .expect("insert probed records");
+
+        let in_window = store
+            .query_dialogs(&DialogQueryFilter {
+                account_ids: vec!["acc_1".to_string()],
+                start_ts: Some(start_ts),
+                end_ts: Some(end_ts),
+                ..DialogQueryFilter::default()
+            })
+            .expect("query [start_ts, end_ts]");
+        assert_eq!(in_window.len(), 2);
+        let probed_row = in_window.iter().find(|d| d.peer_id == 102).expect("102 visible");
+        assert_eq!(probed_row.last_message_at, end_ts + 7200);
+        assert!(in_window.iter().any(|d| d.peer_id == 101));
+        assert!(!in_window.iter().any(|d| d.peer_id == 103));
+
+        // Narrower sub-window after probed_ts must exclude peer 102 (newest <= end_ts was probed_ts).
+        let narrower = store
+            .query_dialogs(&DialogQueryFilter {
+                account_ids: vec!["acc_1".to_string()],
+                start_ts: Some(probed_ts + 1),
+                end_ts: Some(end_ts),
+                ..DialogQueryFilter::default()
+            })
+            .expect("query narrower range");
+        assert!(narrower.is_empty());
+
+        // Single-second match on probed_ts includes peer 102 without mutating last_message_at.
+        let exact_probed = store
+            .query_dialogs(&DialogQueryFilter {
+                account_ids: vec!["acc_1".to_string()],
+                start_ts: Some(probed_ts),
+                end_ts: Some(probed_ts),
+                ..DialogQueryFilter::default()
+            })
+            .expect("query exact probed_ts");
+        assert_eq!(exact_probed.len(), 1);
+        assert_eq!(exact_probed[0].peer_id, 102);
+    }
+
+    #[test]
+    fn user_version_zero_legacy_dialogs_cache_without_probed_column_migrates_cleanly_to_v2() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let db_path = temp.path().join("legacy_v0_synthetic.db");
+
+        {
+            let conn = Connection::open(&db_path).expect("open raw user_version=0 db");
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS clients (
+                    id TEXT PRIMARY KEY,
+                    display_name TEXT NOT NULL,
+                    tdata_path TEXT NOT NULL UNIQUE,
+                    exe_path TEXT,
+                    launch_args_json TEXT NOT NULL,
+                    proxy_mode TEXT NOT NULL,
+                    proxy_custom_url TEXT,
+                    auto_restart_client INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS accounts (
+                    id TEXT PRIMARY KEY,
+                    client_id TEXT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+                    slot_index INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    dc_id INTEGER NOT NULL,
+                    display_name TEXT,
+                    username TEXT,
+                    phone_masked TEXT,
+                    last_synced_at INTEGER,
+                    UNIQUE(client_id, slot_index)
+                );
+                CREATE TABLE IF NOT EXISTS dialogs_cache (
+                    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                    peer_id INTEGER NOT NULL,
+                    title TEXT NOT NULL,
+                    title_lower TEXT NOT NULL,
+                    username TEXT,
+                    username_lower TEXT,
+                    chat_type TEXT NOT NULL,
+                    folders_json TEXT NOT NULL,
+                    last_message_at INTEGER NOT NULL,
+                    last_message_preview TEXT NOT NULL,
+                    unread_count INTEGER NOT NULL,
+                    synced_at INTEGER NOT NULL,
+                    PRIMARY KEY (account_id, peer_id)
+                );
+                CREATE TABLE IF NOT EXISTS dialog_folders (
+                    account_id TEXT NOT NULL,
+                    peer_id INTEGER NOT NULL,
+                    folder_name TEXT NOT NULL,
+                    PRIMARY KEY (account_id, peer_id, folder_name)
+                );
+                CREATE TABLE IF NOT EXISTS export_watermarks (
+                    account_id TEXT NOT NULL,
+                    peer_id INTEGER NOT NULL,
+                    last_exported_msg_id INTEGER NOT NULL,
+                    last_exported_ts INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (account_id, peer_id)
+                );
+                CREATE TABLE IF NOT EXISTS export_runs (
+                    run_id TEXT PRIMARY KEY,
+                    started_at INTEGER NOT NULL,
+                    finished_at INTEGER NOT NULL,
+                    output_dir TEXT NOT NULL,
+                    total_dialogs INTEGER NOT NULL,
+                    exported_dialogs INTEGER NOT NULL,
+                    failed_dialogs INTEGER NOT NULL,
+                    total_messages INTEGER NOT NULL,
+                    total_media INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    errors_json TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS scan_roots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    path TEXT NOT NULL UNIQUE,
+                    created_at INTEGER NOT NULL
+                );
+                INSERT INTO clients VALUES ('c0', 'LegacyV0', 'portable/v0/tdata', NULL, '[]', 'system', NULL, 1, 1700000000);
+                INSERT INTO accounts VALUES ('acc_0', 'c0', 0, 10002, 2, 'Bob', 'bob_dev', NULL, 1700000000);
+                INSERT INTO dialogs_cache VALUES ('acc_0', 8001, '研发同步群', '研发同步群', 'dev_sync', 'dev_sync', 'supergroup', '[]', 1700000500, 'hello', 0, 1700000600);",
+            )
+            .expect("seed user_version=0 pre-v2 db");
+            let uv: i32 = conn
+                .query_row("PRAGMA user_version;", [], |row| row.get(0))
+                .expect("read user_version");
+            assert_eq!(uv, 0);
+        }
+
+        let store = Store::open(&db_path).expect("open and migrate user_version=0 db to v2");
+        let version: i32 = store
+            .lock_conn()
+            .unwrap()
+            .query_row("PRAGMA user_version;", [], |row| row.get(0))
+            .expect("query migrated user_version");
+        assert_eq!(version, CURRENT_SCHEMA_VERSION);
+
+        let dialogs = store
+            .query_dialogs(&DialogQueryFilter {
+                account_ids: vec!["acc_0".to_string()],
+                start_ts: Some(1_700_000_000),
+                end_ts: Some(1_700_001_000),
+                ..DialogQueryFilter::default()
+            })
+            .expect("query pre-existing dialog after v0->v2 migration");
+        assert_eq!(dialogs.len(), 1);
+        assert_eq!(dialogs[0].peer_id, 8001);
+
+        store
+            .replace_account_dialogs_with_probes(
+                "acc_0",
+                &[CachedDialogRecord {
+                    item: sample_dialog(
+                        "acc_0",
+                        8002,
+                        "探针迁移会话",
+                        ChatType::Channel,
+                        vec!["项目协作"],
+                        1_700_005_000,
+                    ),
+                    probed_message_at: Some(1_700_000_800),
+                }],
+            )
+            .expect("upsert probed_message_at after v0->v2 migration");
+
+        let probed_visible = store
+            .query_dialogs(&DialogQueryFilter {
+                account_ids: vec!["acc_0".to_string()],
+                start_ts: Some(1_700_000_000),
+                end_ts: Some(1_700_001_000),
+                ..DialogQueryFilter::default()
+            })
+            .expect("query probed dialog after v0->v2 migration");
+        assert_eq!(probed_visible.len(), 1);
+        assert_eq!(probed_visible[0].peer_id, 8002);
     }
 }
