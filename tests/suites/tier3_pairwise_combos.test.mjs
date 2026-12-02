@@ -3,8 +3,8 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { pathToFileURL } from 'node:url';
-import { launchBrowserSession } from '../helpers/browser.mjs';
+import { assertM5UiReady, withBuiltViteApp } from '../helpers/ui_harness.mjs';
+import { readRustModuleSource } from '../helpers/rust_lexer.mjs';
 import {
   TESTS_DIR,
   WORKSPACE_ROOT,
@@ -30,7 +30,6 @@ import {
   validateSummaryJson,
   validateWindowsSafePath,
 } from '../helpers/schema_validator.mjs';
-import { injectTauriMock } from '../helpers/tauri_mock.mjs';
 
 export const SUITE_CASES = Object.freeze([
   { id: 'T3-01', tier: 3, feature: 'F2,F4,F5', description: 'Multi-client & multi-account discovery + canonical dedup + per-client mutex isolation' },
@@ -62,72 +61,14 @@ function srcTauriDir() {
 }
 
 function readProductFile(relPath) {
+  if (relPath.endsWith('.rs')) {
+    return readRustModuleSource(relPath);
+  }
   const full = path.join(WORKSPACE_ROOT, relPath);
   if (!fs.existsSync(full)) {
     throw new Error(`Missing product file: ${relPath} (expected at ${full})`);
   }
   return fs.readFileSync(full, 'utf8');
-}
-
-function assertM5UiReady() {
-  for (const rel of [
-    'src/App.tsx',
-    'src/lib/tauri.ts',
-    'src/stores/appStore.ts',
-    'src/components/Sidebar.tsx',
-    'src/components/DialogListPane.tsx',
-    'src/components/ExportInspector.tsx',
-    'src/components/HistoryView.tsx',
-    'src/components/ClientSettingsModal.tsx',
-    'src/components/PasscodeModal.tsx',
-  ]) {
-    readProductFile(rel);
-  }
-  assert(!readProductFile('src/App.tsx').includes('基础框架已就绪'), 'M1 placeholder must be replaced');
-}
-
-async function withBuiltViteApp({ viewport = { width: 1440, height: 900 }, colorScheme = 'light', mockState = {} }, fn) {
-  const build = runWorkspaceCommand('pnpm', ['build'], { cwd: WORKSPACE_ROOT });
-  assert.equal(build.status, 0, `pnpm build failed:\n${build.stdout}\n${build.stderr}`);
-  const viteEntry = path.join(WORKSPACE_ROOT, 'node_modules', 'vite', 'dist', 'node', 'index.js');
-  const { preview } = await import(pathToFileURL(viteEntry).href);
-  const server = await preview({
-    root: WORKSPACE_ROOT,
-    preview: { host: '127.0.0.1', port: 0, strictPort: false, open: false },
-    logLevel: 'silent',
-  });
-
-  let session = null;
-  try {
-    const addr = server.httpServer.address();
-    const url = `http://127.0.0.1:${addr.port}/`;
-    session = await launchBrowserSession({ viewport, colorScheme });
-    await injectTauriMock(session.page, mockState);
-    await session.page.addInitScript({
-      content: `(() => {
-        const prev = window.__TAURI_INTERNALS__?.invoke;
-        if (typeof prev === 'function') {
-          window.__TAURI_INTERNALS__.invoke = async (cmd, args = {}) => {
-            if (cmd === 'plugin:dialog|open') {
-              window.__TAURI_MOCK_CALLS__.push({ cmd, args });
-              return 'D:\\\\synthetic\\\\selected_dir';
-            }
-            if (cmd === 'plugin:opener|open_path') {
-              window.__TAURI_MOCK_CALLS__.push({ cmd, args });
-              return null;
-            }
-            return await prev(cmd, args);
-          };
-        }
-      })();`,
-    });
-    await session.page.goto(url, { waitUntil: 'networkidle' });
-    await session.page.waitForTimeout(150);
-    return await fn(session);
-  } finally {
-    await session?.close();
-    await server.close();
-  }
 }
 
 async function locateExportBtn(page) {

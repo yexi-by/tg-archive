@@ -190,6 +190,35 @@ export function createTauriMockInitScript(initialState = {}) {
       return parseMockHostPort(hostPort);
     }
 
+    function redactMockProxyUrl(raw) {
+      if (typeof raw !== 'string') return null;
+      const trimmed = raw.trim();
+      if (!trimmed) return null;
+      const sepIdx = trimmed.indexOf('://');
+      if (sepIdx === -1) return trimmed;
+      const scheme = trimmed.slice(0, sepIdx);
+      const rest = trimmed.slice(sepIdx + 3);
+      const authEndMatch = rest.search(/[/?#]/);
+      const authEnd = authEndMatch === -1 ? rest.length : authEndMatch;
+      const authority = rest.slice(0, authEnd);
+      const suffix = rest.slice(authEnd);
+      const atIdx = authority.lastIndexOf('@');
+      if (atIdx === -1) return trimmed;
+      return scheme + '://***@' + authority.slice(atIdx + 1) + suffix;
+    }
+
+    function requireCamelKey(args, camelKey, snakeKey) {
+      if (Object.prototype.hasOwnProperty.call(args, snakeKey) && !Object.prototype.hasOwnProperty.call(args, camelKey)) {
+        throw {
+          code: 'serialization_error',
+          message: '数据序列化失败',
+          detail: 'invalid IPC argument casing: expected camelCase "' + camelKey + '" instead of "' + snakeKey + '"',
+          retryable: false,
+        };
+      }
+      return args[camelKey];
+    }
+
     window.isTauri = true;
 
     window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
@@ -243,11 +272,12 @@ export function createTauriMockInitScript(initialState = {}) {
           }
 
           case 'update_client_settings': {
-            const client = state.clients.find((c) => c.id === args.client_id || c.id === args.clientId);
+            const clientId = requireCamelKey(args, 'clientId', 'client_id');
+            const client = state.clients.find((c) => c.id === clientId);
             if (!client) {
               throw { code: 'not_found', message: '未找到目标记录或路径', detail: 'client not found', retryable: false };
             }
-            const nextName = args.display_name ?? args.displayName;
+            const nextName = requireCamelKey(args, 'displayName', 'display_name');
             if (nextName !== undefined) {
               const trimmedName = String(nextName).trim();
               if (!trimmedName) {
@@ -266,18 +296,19 @@ export function createTauriMockInitScript(initialState = {}) {
                 if (!validateMockProxyUrl(rawUrl)) {
                   throw { code: 'proxy_config_error', message: '代理配置无效或连接失败', detail: 'invalid custom_url', retryable: true };
                 }
-                customUrl = rawUrl;
+                customUrl = redactMockProxyUrl(rawUrl);
               } else {
-                customUrl = typeof customUrl === 'string' ? (customUrl.trim() || null) : null;
+                customUrl = typeof customUrl === 'string' ? (redactMockProxyUrl(customUrl) || null) : null;
               }
               client.proxy = { mode: p.mode, custom_url: customUrl };
             }
-            client.auto_restart_client = args.auto_restart_client ?? args.autoRestartClient ?? client.auto_restart_client;
+            const autoRestart = requireCamelKey(args, 'autoRestartClient', 'auto_restart_client');
+            client.auto_restart_client = autoRestart ?? client.auto_restart_client;
             return structuredClone(client);
           }
 
           case 'unlock_client_passcode': {
-            const clientId = args.client_id ?? args.clientId;
+            const clientId = requireCamelKey(args, 'clientId', 'client_id');
             const passcode = String(args.passcode ?? '');
             const client = state.clients.find((c) => c.id === clientId);
             if (!client) {
@@ -294,7 +325,7 @@ export function createTauriMockInitScript(initialState = {}) {
           }
 
           case 'lock_client_passcode': {
-            const clientId = args.client_id ?? args.clientId;
+            const clientId = requireCamelKey(args, 'clientId', 'client_id');
             const client = state.clients.find((c) => c.id === clientId);
             if (client) {
               client.passcode_unlocked = false;
@@ -303,8 +334,8 @@ export function createTauriMockInitScript(initialState = {}) {
           }
 
           case 'sync_active_dialogs': {
-            const req = args.req || args;
-            const ch = args.onProgress ?? args.on_progress;
+            const req = args.req;
+            const ch = requireCamelKey(args, 'onProgress', 'on_progress');
             const client = state.clients.find((c) => c.id === req.client_id);
             if (!client) {
               throw { code: 'not_found', message: '未找到目标记录或路径', detail: 'client not found', retryable: false };
@@ -344,8 +375,8 @@ export function createTauriMockInitScript(initialState = {}) {
             state.exportActive = true;
             state.cancelRequested = false;
             try {
-              const req = args.req || args;
-              const ch = args.onProgress ?? args.on_progress;
+              const req = args.req;
+              const ch = requireCamelKey(args, 'onProgress', 'on_progress');
               if (!Number.isInteger(req.max_file_size_mb) || req.max_file_size_mb < 0 || req.max_file_size_mb > 0xffffffff) {
                 throw {
                   code: 'serialization_error',

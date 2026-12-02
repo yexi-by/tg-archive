@@ -925,19 +925,19 @@ async function runSelfCheck() {
 
         let wrongPassCode = null;
         try {
-          await invoke('unlock_client_passcode', { client_id: 'client_beta', passcode: 'wrong' });
+          await invoke('unlock_client_passcode', { clientId: 'client_beta', passcode: 'wrong' });
         } catch (err) {
           wrongPassCode = err?.code ?? null;
         }
 
         let unsetPassCode = null;
         try {
-          await invoke('unlock_client_passcode', { client_id: 'client_gamma', passcode: 'anything' });
+          await invoke('unlock_client_passcode', { clientId: 'client_gamma', passcode: 'anything' });
         } catch (err) {
           unsetPassCode = err?.code ?? null;
         }
 
-        await invoke('unlock_client_passcode', { client_id: 'client_beta', passcode: 'secret-pass' });
+        await invoke('unlock_client_passcode', { clientId: 'client_beta', passcode: 'secret-pass' });
         const betaEvents = [];
         const betaCh = new Channel((evt) => betaEvents.push(evt));
         const syncedBeta = await invoke('sync_active_dialogs', {
@@ -955,10 +955,10 @@ async function runSelfCheck() {
         let badProxyCode = null;
         try {
           await invoke('update_client_settings', {
-            client_id: 'client_alpha',
-            display_name: '桌面客户端 Alpha',
+            clientId: 'client_alpha',
+            displayName: '桌面客户端 Alpha',
             proxy: { mode: 'custom', custom_url: 'not-a-url' },
-            auto_restart_client: true,
+            autoRestartClient: true,
           });
         } catch (err) {
           badProxyCode = err?.code ?? null;
@@ -967,20 +967,20 @@ async function runSelfCheck() {
         let portlessProxyCode = null;
         try {
           await invoke('update_client_settings', {
-            client_id: 'client_alpha',
-            display_name: '桌面客户端 Alpha',
+            clientId: 'client_alpha',
+            displayName: '桌面客户端 Alpha',
             proxy: { mode: 'custom', custom_url: 'http://127.0.0.1' },
-            auto_restart_client: true,
+            autoRestartClient: true,
           });
         } catch (err) {
           portlessProxyCode = err?.code ?? null;
         }
 
         const bareHostProxy = await invoke('update_client_settings', {
-          client_id: 'client_alpha',
-          display_name: '桌面客户端 Alpha',
+          clientId: 'client_alpha',
+          displayName: '桌面客户端 Alpha',
           proxy: { mode: 'custom', custom_url: '127.0.0.1:7890' },
-          auto_restart_client: true,
+          autoRestartClient: true,
         });
 
         const exportEvents = [];
