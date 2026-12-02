@@ -1034,12 +1034,14 @@ async fn start_loopback_http_connect_relay(
     let accept_handle = tokio::spawn(async move {
         let mut connections = JoinSet::new();
         loop {
+            while connections.try_join_next().is_some() {}
             tokio::select! {
                 biased;
                 _ = loop_cancel.cancelled() => {
                     connections.abort_all();
                     break;
                 }
+                Some(_) = connections.join_next(), if !connections.is_empty() => {}
                 accept_res = listener.accept() => {
                     match accept_res {
                         Ok((stream, _peer_addr)) => {

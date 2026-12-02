@@ -3,10 +3,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use grammers_client::Client;
 use grammers_client::message::Message;
 use grammers_client::peer::{Dialog, Peer};
-use grammers_mtsender::{InvocationError, RpcError};
+use grammers_mtsender::InvocationError;
 use grammers_session::types::PeerId;
 use grammers_tl_types as tl;
 use tokio_util::sync::CancellationToken;
@@ -25,7 +24,50 @@ use super::tdata_bridge::{PasscodeVault, load_tdata_sessions};
 
 const MAX_ARCHIVE_DIALOGS_LIMIT: i32 = 100;
 const MAX_FLOOD_WAIT_RETRY_SECS: u64 = 30;
+const MAX_FLOOD_WAIT_ATTEMPTS: usize = 3;
 const PREVIEW_MAX_CHARS: usize = 120;
+const EARLY_STOP_CONSECUTIVE_OLDER: usize = 20;
+
+/// Tracks consecutive non-pinned dialogs older than `start_ts` so dialog pagination
+/// can terminate safely once past the active time window without missing pinned dialogs
+/// or minor server-side timestamp jitter.
+#[derive(Debug, Clone, Copy)]
+pub struct NonPinnedEarlyStop {
+    start_ts: Option<i64>,
+    threshold: usize,
+    consecutive_older: usize,
+}
+
+impl NonPinnedEarlyStop {
+    pub fn new(start_ts: Option<i64>, threshold: usize) -> Self {
+        Self {
+            start_ts,
+            threshold: threshold.max(1),
+            consecutive_older: 0,
+        }
+    }
+
+    /// Observes a single dialog and returns `true` when pagination should stop early.
+    pub fn observe(&mut self, is_pinned: bool, last_msg_ts: i64) -> bool {
+        let Some(bound) = self.start_ts else {
+            return false;
+        };
+        if is_pinned || last_msg_ts <= 0 {
+            return false;
+        }
+        if last_msg_ts < bound {
+            self.consecutive_older += 1;
+            self.consecutive_older >= self.threshold
+        } else {
+            self.consecutive_older = 0;
+            false
+        }
+    }
+}
+
+fn is_dialog_pinned(raw: &tl::enums::Dialog) -> bool {
+    matches!(raw, tl::enums::Dialog::Dialog(d) if d.pinned)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PruningDecision {
@@ -879,10 +921,11 @@ async fn sync_single_account(
     let mut matched: Vec<CachedDialogRecord> = Vec::new();
     let mut scanned_count = 0usize;
     let mut saw_archive_folder = false;
+    let mut early_stop = NonPinnedEarlyStop::new(req.start_ts, EARLY_STOP_CONSECUTIVE_OLDER);
 
     let mut dialogs = client.iter_dialogs();
     loop {
-        let mut retried_flood = false;
+        let mut flood_attempts = 0usize;
         let next_opt = loop {
             match run_cancellable(cancel, async {
                 dialogs
@@ -893,11 +936,11 @@ async fn sync_single_account(
             .await
             {
                 Ok(val) => break val,
-                Err(AppError::Telegram(msg)) if !retried_flood => {
+                Err(AppError::Telegram(msg)) if flood_attempts < MAX_FLOOD_WAIT_ATTEMPTS => {
                     if let Some(wait_secs) = parse_flood_wait_seconds(&msg)
                         && wait_secs <= MAX_FLOOD_WAIT_RETRY_SECS
                     {
-                        retried_flood = true;
+                        flood_attempts += 1;
                         tokio::select! {
                             biased;
                             _ = cancel.cancelled() => return Err(AppError::Cancelled),
@@ -920,6 +963,11 @@ async fn sync_single_account(
         }
 
         scanned_count += 1;
+        let dialog_pinned = is_dialog_pinned(&dialog.raw);
+        let dialog_last_ts = dialog
+            .last_message
+            .as_ref()
+            .map_or(0, |m| m.date().as_second().max(0));
         if let Some(record) = evaluate_live_dialog(
             &probe_driver,
             &updated_slot.id,
@@ -941,6 +989,10 @@ async fn sync_single_account(
                 scanned_count,
                 matched_count: matched.len(),
             });
+        }
+
+        if early_stop.observe(dialog_pinned, dialog_last_ts) {
+            break;
         }
     }
 
@@ -1080,6 +1132,7 @@ async fn fetch_archived_dialogs<D: DialogProbeDriver>(
     let mut offset_date: i32 = 0;
     let mut offset_id: i32 = 0;
     let mut offset_peer = tl::enums::InputPeer::Empty;
+    let mut early_stop = NonPinnedEarlyStop::new(req.start_ts, EARLY_STOP_CONSECUTIVE_OLDER);
 
     loop {
         let request = tl::functions::messages::GetDialogs {
@@ -1123,6 +1176,7 @@ async fn fetch_archived_dialogs<D: DialogProbeDriver>(
         let mut next_offset_date = 0i32;
         let mut next_offset_id = 0i32;
         let mut next_offset_peer = tl::enums::InputPeer::Empty;
+        let mut stopped_early = false;
 
         for raw_dialog in &dialogs {
             let tl::enums::Dialog::Dialog(d) = raw_dialog else {
@@ -1144,13 +1198,16 @@ async fn fetch_archived_dialogs<D: DialogProbeDriver>(
                 next_offset_peer = input_peer.clone();
             }
 
+            let last_msg_ts = msg_date.max(0);
             if let Some(allowed) = wanted_types
                 && !allowed.contains(&chat_type)
             {
+                if early_stop.observe(d.pinned, last_msg_ts) {
+                    stopped_early = true;
+                    break;
+                }
                 continue;
             }
-
-            let last_msg_ts = msg_date.max(0);
             let (is_muted, is_read, _is_archived, unread_count) =
                 extract_dialog_flags(raw_dialog, now_ts);
             let folders = match_dialog_folders(
@@ -1191,9 +1248,14 @@ async fn fetch_archived_dialogs<D: DialogProbeDriver>(
             {
                 results.push(record);
             }
+
+            if early_stop.observe(d.pinned, last_msg_ts) {
+                stopped_early = true;
+                break;
+            }
         }
 
-        if is_last_chunk || next_offset_date == 0 {
+        if stopped_early || is_last_chunk || next_offset_date == 0 {
             break;
         }
         offset_date = next_offset_date;
@@ -1412,7 +1474,7 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T, InvocationError>>,
 {
-    let mut retried_flood = false;
+    let mut flood_attempts = 0usize;
     loop {
         match run_cancellable(cancel, async {
             op().await.map_err(|err| handle.map_invocation_error(err))
@@ -1420,11 +1482,11 @@ where
         .await
         {
             Ok(val) => return Ok(val),
-            Err(AppError::Telegram(msg)) if !retried_flood => {
+            Err(AppError::Telegram(msg)) if flood_attempts < MAX_FLOOD_WAIT_ATTEMPTS => {
                 if let Some(wait_secs) = parse_flood_wait_seconds(&msg)
                     && wait_secs <= MAX_FLOOD_WAIT_RETRY_SECS
                 {
-                    retried_flood = true;
+                    flood_attempts += 1;
                     tokio::select! {
                         biased;
                         _ = cancel.cancelled() => return Err(AppError::Cancelled),
@@ -1452,14 +1514,6 @@ fn parse_flood_wait_seconds(msg: &str) -> Option<u64> {
     }
     digits.parse().ok()
 }
-
-#[allow(dead_code)]
-fn _rpc_error_is_flood_wait(err: &RpcError) -> bool {
-    err.code == 420 && err.name == "FLOOD_WAIT"
-}
-
-#[allow(dead_code)]
-fn _unused_client_type_anchor(_c: &Client) {}
 
 fn now_unix_ts() -> i64 {
     SystemTime::now()
@@ -2178,5 +2232,29 @@ mod tests {
             .find(|d| d.peer_id == -1_000_000_002_002)
             .expect("ProbeBoundary dialog must remain visible in post-sync query_dialogs");
         assert_eq!(visible_probe_hit.last_message_at, end_ts + 3600);
+    }
+
+    #[test]
+    fn non_pinned_early_stop_ignores_pinned_and_resets_on_in_window_dialogs() {
+        let mut unbounded = NonPinnedEarlyStop::new(None, 3);
+        for _ in 0..10 {
+            assert!(!unbounded.observe(false, 100));
+        }
+
+        let mut tracker = NonPinnedEarlyStop::new(Some(1_000), 3);
+        // Old pinned dialogs must never trigger early stop
+        for _ in 0..5 {
+            assert!(!tracker.observe(true, 100));
+        }
+        // Two old non-pinned dialogs, then one in-window resets consecutive counter
+        assert!(!tracker.observe(false, 999));
+        assert!(!tracker.observe(false, 500));
+        assert!(!tracker.observe(false, 1_000));
+        // Zero timestamp dialogs are ignored
+        assert!(!tracker.observe(false, 0));
+        // Now 3 consecutive non-pinned dialogs older than start_ts trigger early stop
+        assert!(!tracker.observe(false, 950));
+        assert!(!tracker.observe(false, 900));
+        assert!(tracker.observe(false, 850));
     }
 }

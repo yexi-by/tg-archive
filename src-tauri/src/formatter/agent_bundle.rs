@@ -432,7 +432,7 @@ impl ExportBundleWriter {
         fs::create_dir_all(&layout.dialog_dir)?;
         fs::create_dir_all(&layout.media_dir)?;
 
-        let mut sorted_messages = data.messages.clone();
+        let mut sorted_messages: Vec<&BundleMessage> = data.messages.iter().collect();
         sorted_messages.sort_by(|a, b| a.timestamp.cmp(&b.timestamp).then_with(|| a.msg_id.cmp(&b.msg_id)));
 
         let mut media_downloaded = 0u64;
@@ -963,174 +963,202 @@ fn build_export_window(config: &BundleConfig) -> AppResult<BundleExportWindow> {
     })
 }
 
+const FILE_BUF_CAPACITY: usize = 64 * 1024;
+
+/// Writes a bundle file atomically using a short sibling temporary file and rename,
+/// ensuring crashes or I/O errors never leave half-written JSON/JSONL/Markdown files
+/// while staying strictly within Windows `MAX_PATH` budgets.
+fn write_file_atomic<F>(path: &Path, write_fn: F) -> AppResult<()>
+where
+    F: FnOnce(&mut BufWriter<File>) -> AppResult<()>,
+{
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp_path = parent.join(".tga.tmp");
+    let write_result = (|| -> AppResult<()> {
+        let file = File::create(&tmp_path)?;
+        let mut writer = BufWriter::with_capacity(FILE_BUF_CAPACITY, file);
+        write_fn(&mut writer)?;
+        writer.flush()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(AppError::Io(err));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_chat_markdown(
     path: &Path,
     config: &BundleConfig,
     account: &AccountSlot,
     dialog: &DialogItem,
-    messages: &[BundleMessage],
+    messages: &[&BundleMessage],
     speakers: &BTreeMap<i64, SpeakerInfo>,
     media_downloaded: u64,
     media_skipped: u64,
     media_failed: u64,
 ) -> AppResult<()> {
-    let file = File::create(path)?;
-    let mut writer = BufWriter::new(file);
+    write_file_atomic(path, |writer| {
+        let offset = config.timezone_offset_minutes;
+        let tz_label = format_utc_offset(offset);
+        let account_label = format_account_label(account);
+        let range_text = match (config.start_ts, config.end_ts) {
+            (Some(s), Some(e)) => format!(
+                "{} ~ {}",
+                format_timestamp_iso(s, offset),
+                format_timestamp_iso(e, offset)
+            ),
+            (Some(s), None) => format!("{} ~ 至今", format_timestamp_iso(s, offset)),
+            (None, Some(e)) => format!("最初 ~ {}", format_timestamp_iso(e, offset)),
+            (None, None) => "全部时间".to_string(),
+        };
 
-    let offset = config.timezone_offset_minutes;
-    let tz_label = format_utc_offset(offset);
-    let account_label = format_account_label(account);
-    let range_text = match (config.start_ts, config.end_ts) {
-        (Some(s), Some(e)) => format!(
-            "{} ~ {}",
-            format_timestamp_iso(s, offset),
-            format_timestamp_iso(e, offset)
-        ),
-        (Some(s), None) => format!("{} ~ 至今", format_timestamp_iso(s, offset)),
-        (None, Some(e)) => format!("最初 ~ {}", format_timestamp_iso(e, offset)),
-        (None, None) => "全部时间".to_string(),
-    };
-
-    writeln!(writer, "# {}", sanitize_heading_line(&dialog.title))?;
-    writeln!(writer)?;
-    writeln!(writer, "- 会话 ID (`peer_id`): `{}`", dialog.peer_id)?;
-    writeln!(writer, "- 会话类型: `{}`", dialog.chat_type)?;
-    writeln!(
-        writer,
-        "- 所属账号: {} (`user_id`: `{}`)",
-        account_label, account.user_id
-    )?;
-    writeln!(writer, "- 时区: `{tz_label}`")?;
-    writeln!(writer, "- 时间范围: {range_text}")?;
-    writeln!(writer, "- 消息总数: `{}`", messages.len())?;
-    writeln!(
-        writer,
-        "- 媒体统计: 已下载 `{media_downloaded}` / 跳过 `{media_skipped}` / 失败 `{media_failed}`"
-    )?;
-    writeln!(writer)?;
-
-    let mut current_date: Option<String> = None;
-    for msg in messages {
-        let date_str = format_ymd_dash(msg.timestamp, offset);
-        if current_date.as_deref() != Some(date_str.as_str()) {
-            writeln!(writer, "## {date_str}")?;
-            writeln!(writer)?;
-            current_date = Some(date_str);
-        }
-
-        let time_str = format_hms(msg.timestamp, offset);
-        let speaker_label = format_speaker_label(msg, speakers);
-
-        write!(
+        writeln!(writer, "# {}", sanitize_heading_line(&dialog.title))?;
+        writeln!(writer)?;
+        writeln!(writer, "- 会话 ID (`peer_id`): `{}`", dialog.peer_id)?;
+        writeln!(writer, "- 会话类型: `{}`", dialog.chat_type)?;
+        writeln!(
             writer,
-            "- **#{}** [{}] **{}**",
-            msg.msg_id, time_str, speaker_label
+            "- 所属账号: {} (`user_id`: `{}`)",
+            account_label, account.user_id
         )?;
+        writeln!(writer, "- 时区: `{tz_label}`")?;
+        writeln!(writer, "- 时间范围: {range_text}")?;
+        writeln!(writer, "- 消息总数: `{}`", messages.len())?;
+        writeln!(
+            writer,
+            "- 媒体统计: 已下载 `{media_downloaded}` / 跳过 `{media_skipped}` / 失败 `{media_failed}`"
+        )?;
+        writeln!(writer)?;
 
-        if let Some(title) = msg.topic_title.as_deref().filter(|s| !s.trim().is_empty()) {
-            write!(writer, " [话题: {}]", sanitize_inline_text(title))?;
-        } else if let Some(tid) = msg.topic_id {
-            write!(writer, " [话题: #{tid}]")?;
-        }
-
-        if let Some(fwd) = msg.fwd_from.as_deref().filter(|s| !s.trim().is_empty()) {
-            write!(writer, " [转发自: {}]", sanitize_inline_text(fwd))?;
-        }
-
-        if msg.edited_at.is_some() {
-            write!(writer, " [已编辑]")?;
-        }
-
-        if let Some(reply_id) = msg.reply_to_msg_id {
-            match msg.reply_snippet.as_deref().filter(|s| !s.trim().is_empty()) {
-                Some(snippet) => write!(
-                    writer,
-                    " ↩ #{reply_id} {}",
-                    truncate_chars(&sanitize_inline_text(snippet), 80)
-                )?,
-                None => write!(writer, " ↩ #{reply_id}")?,
+        let mut current_date: Option<String> = None;
+        for msg in messages {
+            let date_str = format_ymd_dash(msg.timestamp, offset);
+            if current_date.as_deref() != Some(date_str.as_str()) {
+                writeln!(writer, "## {date_str}")?;
+                writeln!(writer)?;
+                current_date = Some(date_str);
             }
-        }
 
-        let normalized_body = msg.text.replace("\r\n", "\n").replace('\r', "\n");
-        let body = normalized_body.trim();
-        let service_body = msg
-            .service_action
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("");
+            let time_str = format_hms(msg.timestamp, offset);
+            let speaker_label = format_speaker_label(msg, speakers);
 
-        if msg.is_service && body.is_empty() {
-            if !service_body.is_empty() {
-                writeln!(writer, ": [系统消息: {}]", sanitize_inline_text(service_body))?;
+            write!(
+                writer,
+                "- **#{}** [{}] **{}**",
+                msg.msg_id, time_str, speaker_label
+            )?;
+
+            if let Some(title) = msg.topic_title.as_deref().filter(|s| !s.trim().is_empty()) {
+                write!(writer, " [话题: {}]", sanitize_inline_text(title))?;
+            } else if let Some(tid) = msg.topic_id {
+                write!(writer, " [话题: #{tid}]")?;
+            }
+
+            if let Some(fwd) = msg.fwd_from.as_deref().filter(|s| !s.trim().is_empty()) {
+                write!(writer, " [转发自: {}]", sanitize_inline_text(fwd))?;
+            }
+
+            if msg.edited_at.is_some() {
+                write!(writer, " [已编辑]")?;
+            }
+
+            if let Some(reply_id) = msg.reply_to_msg_id {
+                match msg.reply_snippet.as_deref().filter(|s| !s.trim().is_empty()) {
+                    Some(snippet) => write!(
+                        writer,
+                        " ↩ #{reply_id} {}",
+                        truncate_chars(&sanitize_inline_text(snippet), 80)
+                    )?,
+                    None => write!(writer, " ↩ #{reply_id}")?,
+                }
+            }
+
+            let normalized_body = msg.text.replace("\r\n", "\n").replace('\r', "\n");
+            let body = normalized_body.trim();
+            let service_body = msg
+                .service_action
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("");
+
+            if msg.is_service && body.is_empty() {
+                if !service_body.is_empty() {
+                    writeln!(writer, ": [系统消息: {}]", sanitize_inline_text(service_body))?;
+                } else {
+                    writeln!(writer, ": [系统消息]")?;
+                }
+            } else if body.is_empty() {
+                writeln!(writer)?;
+            } else if !body.contains('\n') {
+                writeln!(writer, ": {}", escape_leading_markdown_heading(body))?;
             } else {
-                writeln!(writer, ": [系统消息]")?;
+                writeln!(writer, ":")?;
+                for line in body.lines() {
+                    writeln!(writer, "  > {}", line.trim_end())?;
+                }
             }
-        } else if body.is_empty() {
-            writeln!(writer)?;
-        } else if !body.contains('\n') {
-            writeln!(writer, ": {}", escape_leading_markdown_heading(body))?;
-        } else {
-            writeln!(writer, ":")?;
-            for line in body.lines() {
-                writeln!(writer, "  > {}", line.trim_end())?;
+
+            for att in &msg.attachments {
+                let line = format_markdown_attachment(att);
+                writeln!(writer, "  - {line}")?;
             }
         }
 
-        for att in &msg.attachments {
-            let line = format_markdown_attachment(att);
-            writeln!(writer, "  - {line}")?;
-        }
-    }
-
-    writer.flush()?;
-    Ok(())
+        Ok(())
+    })
 }
 
 fn write_messages_jsonl(
     path: &Path,
-    messages: &[BundleMessage],
+    messages: &[&BundleMessage],
     timezone_offset_minutes: i32,
 ) -> AppResult<()> {
-    let file = File::create(path)?;
-    let mut writer = BufWriter::new(file);
-
-    for msg in messages {
-        let record = JsonlMessageRecord {
-            msg_id: msg.msg_id,
-            timestamp: msg.timestamp,
-            datetime: format_timestamp_iso(msg.timestamp, timezone_offset_minutes),
-            sender_id: msg.sender_id,
-            sender_name: msg.sender_name.as_deref(),
-            sender_username: msg.sender_username.as_deref(),
-            sender_rank: msg.sender_rank.as_deref(),
-            reply_to_msg_id: msg.reply_to_msg_id,
-            reply_snippet: msg.reply_snippet.as_deref(),
-            fwd_from: msg.fwd_from.as_deref(),
-            edited_at: msg.edited_at,
-            topic_id: msg.topic_id,
-            topic_title: msg.topic_title.as_deref(),
-            text: &msg.text,
-            is_service: msg.is_service,
-            service_action: msg.service_action.as_deref(),
-            attachments: &msg.attachments,
-        };
-        serde_json::to_writer(&mut writer, &record)?;
-        writer.write_all(b"\n")?;
-    }
-
-    writer.flush()?;
-    Ok(())
+    write_file_atomic(path, |writer| {
+        for msg in messages {
+            let record = JsonlMessageRecord {
+                msg_id: msg.msg_id,
+                timestamp: msg.timestamp,
+                datetime: format_timestamp_iso(msg.timestamp, timezone_offset_minutes),
+                sender_id: msg.sender_id,
+                sender_name: msg.sender_name.as_deref(),
+                sender_username: msg.sender_username.as_deref(),
+                sender_rank: msg.sender_rank.as_deref(),
+                reply_to_msg_id: msg.reply_to_msg_id,
+                reply_snippet: msg.reply_snippet.as_deref(),
+                fwd_from: msg.fwd_from.as_deref(),
+                edited_at: msg.edited_at,
+                topic_id: msg.topic_id,
+                topic_title: msg.topic_title.as_deref(),
+                text: &msg.text,
+                is_service: msg.is_service,
+                service_action: msg.service_action.as_deref(),
+                attachments: &msg.attachments,
+            };
+            serde_json::to_writer(&mut *writer, &record)?;
+            writer.write_all(b"\n")?;
+        }
+        Ok(())
+    })
 }
 
 fn write_pretty_json<T: Serialize>(path: &Path, value: &T) -> AppResult<()> {
-    let file = File::create(path)?;
-    let mut writer = BufWriter::new(file);
-    serde_json::to_writer_pretty(&mut writer, value)?;
-    writer.write_all(b"\n")?;
-    writer.flush()?;
-    Ok(())
+    write_file_atomic(path, |writer| {
+        serde_json::to_writer_pretty(&mut *writer, value)?;
+        writer.write_all(b"\n")?;
+        Ok(())
+    })
 }
 
 fn format_markdown_attachment(att: &BundleAttachment) -> String {
