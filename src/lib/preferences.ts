@@ -1,9 +1,12 @@
-import type { MediaPolicy, ThemeMode } from "../types/ipc";
+import type { DatePreset, MediaPolicy, ThemeMode } from "../types/ipc";
 
 const STORAGE_KEY = "tg-archive:ui-preferences:v1";
 
 export interface UiPreferences {
   themeMode: ThemeMode;
+  exportDatePreset: DatePreset;
+  exportCustomStartDate: string;
+  exportCustomEndDate: string;
   exportOutputDir: string;
   mediaPolicy: MediaPolicy;
   maxFileSizeMb: number;
@@ -15,6 +18,9 @@ export interface UiPreferences {
 
 export const DEFAULT_UI_PREFERENCES: Readonly<UiPreferences> = Object.freeze({
   themeMode: "system",
+  exportDatePreset: "all",
+  exportCustomStartDate: "",
+  exportCustomEndDate: "",
   exportOutputDir: "",
   mediaPolicy: "documents_and_images",
   maxFileSizeMb: 50,
@@ -25,6 +31,14 @@ export const DEFAULT_UI_PREFERENCES: Readonly<UiPreferences> = Object.freeze({
 });
 
 const VALID_THEME_MODES = new Set<ThemeMode>(["system", "light", "dark"]);
+const VALID_DATE_PRESETS = new Set<DatePreset>([
+  "all",
+  "this_month",
+  "last_month",
+  "last_7_days",
+  "last_30_days",
+  "custom",
+]);
 const VALID_MEDIA_POLICIES = new Set<MediaPolicy>([
   "all",
   "documents_and_images",
@@ -59,6 +73,19 @@ export function loadUiPreferences(): UiPreferences {
         VALID_THEME_MODES.has(parsed.themeMode as ThemeMode)
           ? (parsed.themeMode as ThemeMode)
           : DEFAULT_UI_PREFERENCES.themeMode,
+      exportDatePreset:
+        typeof parsed.exportDatePreset === "string" &&
+        VALID_DATE_PRESETS.has(parsed.exportDatePreset as DatePreset)
+          ? (parsed.exportDatePreset as DatePreset)
+          : DEFAULT_UI_PREFERENCES.exportDatePreset,
+      exportCustomStartDate:
+        typeof parsed.exportCustomStartDate === "string"
+          ? parsed.exportCustomStartDate
+          : DEFAULT_UI_PREFERENCES.exportCustomStartDate,
+      exportCustomEndDate:
+        typeof parsed.exportCustomEndDate === "string"
+          ? parsed.exportCustomEndDate
+          : DEFAULT_UI_PREFERENCES.exportCustomEndDate,
       exportOutputDir:
         typeof parsed.exportOutputDir === "string"
           ? parsed.exportOutputDir

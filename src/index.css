@@ -27,6 +27,8 @@
   --danger-solid-hover: #a61e1e;
   --success: #1b7f3b;
   --warning: #9c5700;
+  --bg-warning-soft: rgba(217, 119, 6, 0.09);
+  --border-warning-soft: rgba(217, 119, 6, 0.24);
   --focus-ring: rgba(10, 132, 255, 0.45);
 
   /* 全局物理缓动曲线与节拍（克制、跟手、无拖沓） */
@@ -70,6 +72,8 @@
     --danger-solid-hover: #e03131;
     --success: #32d74b;
     --warning: #ffd60a;
+    --bg-warning-soft: rgba(255, 214, 10, 0.11);
+    --border-warning-soft: rgba(255, 214, 10, 0.24);
     --focus-ring: rgba(10, 132, 255, 0.55);
   }
 }
@@ -101,6 +105,8 @@
   --danger-solid-hover: #e03131;
   --success: #32d74b;
   --warning: #ffd60a;
+  --bg-warning-soft: rgba(255, 214, 10, 0.11);
+  --border-warning-soft: rgba(255, 214, 10, 0.24);
   --focus-ring: rgba(10, 132, 255, 0.55);
 }
 

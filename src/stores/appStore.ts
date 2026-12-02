@@ -1,5 +1,10 @@
 import { create } from "zustand";
-import { dialogKey, resolveDatePresetRange } from "../lib/format";
+import {
+  DEFAULT_DIALOG_OVERRIDE,
+  dialogKey,
+  hasDialogOverride,
+  resolveDatePresetRange,
+} from "../lib/format";
 import {
   loadUiPreferences,
   saveUiPreferences,
@@ -23,12 +28,15 @@ import type {
   ChatType,
   ClientWithAccounts,
   DatePreset,
+  DialogExportOverride,
   DialogItem,
   ExportProgressEvent,
   ExportRunSummary,
   ExportTarget,
+  ExportTargetOverrides,
   MediaPolicy,
   ProxyConfig,
+  SelectedDialogMeta,
   SyncProgressEvent,
   ThemeMode,
   UiError,
@@ -68,6 +76,8 @@ interface AppStoreState {
   selectedFolder: string | null;
   knownFolders: string[];
   selectedTargets: Record<string, ExportTarget>;
+  selectedDialogMeta: Record<string, SelectedDialogMeta>;
+  dialogOverrides: Record<string, DialogExportOverride>;
 
   syncing: boolean;
   syncingClientId: string | null;
@@ -75,6 +85,9 @@ interface AppStoreState {
   syncStatusText: string | null;
   syncProgress: SyncProgressEvent | null;
 
+  exportDatePreset: DatePreset;
+  exportCustomStartDate: string;
+  exportCustomEndDate: string;
   exportOutputDir: string;
   mediaPolicy: MediaPolicy;
   maxFileSizeMb: number;
@@ -113,6 +126,13 @@ interface AppStoreState {
   toggleDialogSelection: (dialog: DialogItem) => void;
   selectAllFiltered: () => void;
   clearSelection: () => void;
+  removeSelectedTarget: (key: string) => void;
+
+  setExportDatePreset: (preset: DatePreset) => void;
+  setExportCustomDateRange: (start: string, end: string) => void;
+  setDialogOverride: (key: string, patch: Partial<DialogExportOverride>) => void;
+  resetDialogOverride: (key: string) => void;
+  resetAllDialogOverrides: () => void;
 
   setExportOutputDir: (dir: string) => void;
   setMediaPolicy: (policy: MediaPolicy) => void;
@@ -197,9 +217,13 @@ function pruneAccountReferences(
   clients: ClientWithAccounts[],
   selectedAccountIds: string[],
   selectedTargets: Record<string, ExportTarget>,
+  selectedDialogMeta: Record<string, SelectedDialogMeta>,
+  dialogOverrides: Record<string, DialogExportOverride>,
 ): {
   selectedAccountIds: string[];
   selectedTargets: Record<string, ExportTarget>;
+  selectedDialogMeta: Record<string, SelectedDialogMeta>;
+  dialogOverrides: Record<string, DialogExportOverride>;
 } {
   const validAccounts = new Set<string>();
   for (const client of clients) {
@@ -212,15 +236,23 @@ function pruneAccountReferences(
   // 处于本地密码锁定状态的客户端在解锁前账号列表可能暂时为空。
   const hasLockedClients = clients.some((c) => c.passcode_locked && !c.passcode_unlocked);
   if (hasLockedClients && validAccounts.size === 0) {
-    return { selectedAccountIds, selectedTargets };
+    return { selectedAccountIds, selectedTargets, selectedDialogMeta, dialogOverrides };
   }
 
   const nextAccountIds = selectedAccountIds.filter((id) => validAccounts.has(id));
   let targetsChanged = false;
   const nextTargets: Record<string, ExportTarget> = {};
+  const nextMeta: Record<string, SelectedDialogMeta> = {};
+  const nextOverrides: Record<string, DialogExportOverride> = {};
   for (const [key, target] of Object.entries(selectedTargets)) {
     if (validAccounts.has(target.account_id)) {
       nextTargets[key] = target;
+      if (selectedDialogMeta[key]) {
+        nextMeta[key] = selectedDialogMeta[key];
+      }
+      if (dialogOverrides[key]) {
+        nextOverrides[key] = dialogOverrides[key];
+      }
     } else {
       targetsChanged = true;
     }
@@ -232,12 +264,17 @@ function pruneAccountReferences(
         ? selectedAccountIds
         : nextAccountIds,
     selectedTargets: targetsChanged ? nextTargets : selectedTargets,
+    selectedDialogMeta: targetsChanged ? nextMeta : selectedDialogMeta,
+    dialogOverrides: targetsChanged ? nextOverrides : dialogOverrides,
   };
 }
 
 function persistPrefsFromState(state: AppStoreState): void {
   const prefs: UiPreferences = {
     themeMode: state.themeMode,
+    exportDatePreset: state.exportDatePreset,
+    exportCustomStartDate: state.exportCustomStartDate,
+    exportCustomEndDate: state.exportCustomEndDate,
     exportOutputDir: state.exportOutputDir,
     mediaPolicy: state.mediaPolicy,
     maxFileSizeMb: state.maxFileSizeMb,
@@ -270,6 +307,8 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
   selectedFolder: null,
   knownFolders: [],
   selectedTargets: {},
+  selectedDialogMeta: {},
+  dialogOverrides: {},
 
   syncing: false,
   syncingClientId: null,
@@ -277,6 +316,9 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
   syncStatusText: null,
   syncProgress: null,
 
+  exportDatePreset: initialPrefs.exportDatePreset,
+  exportCustomStartDate: initialPrefs.exportCustomStartDate,
+  exportCustomEndDate: initialPrefs.exportCustomEndDate,
   exportOutputDir: initialPrefs.exportOutputDir,
   mediaPolicy: initialPrefs.mediaPolicy,
   maxFileSizeMb: initialPrefs.maxFileSizeMb,
@@ -367,26 +409,104 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
   toggleDialogSelection: (dialog) => {
     const key = dialogKey(dialog.account_id, dialog.peer_id);
     const prev = get().selectedTargets;
-    const next = { ...prev };
-    if (next[key]) {
-      delete next[key];
+    const nextTargets = { ...prev };
+    const nextMeta = { ...get().selectedDialogMeta };
+    const nextOverrides = { ...get().dialogOverrides };
+    if (nextTargets[key]) {
+      delete nextTargets[key];
+      delete nextMeta[key];
+      delete nextOverrides[key];
     } else {
-      next[key] = { account_id: dialog.account_id, peer_id: dialog.peer_id };
+      nextTargets[key] = { account_id: dialog.account_id, peer_id: dialog.peer_id };
+      nextMeta[key] = { title: dialog.title, chatType: dialog.chat_type };
     }
-    set({ selectedTargets: next });
+    set({
+      selectedTargets: nextTargets,
+      selectedDialogMeta: nextMeta,
+      dialogOverrides: nextOverrides,
+    });
   },
 
   selectAllFiltered: () => {
-    const { dialogs, selectedTargets } = get();
-    const next = { ...selectedTargets };
+    const { dialogs, selectedTargets, selectedDialogMeta } = get();
+    const nextTargets = { ...selectedTargets };
+    const nextMeta = { ...selectedDialogMeta };
     for (const d of dialogs) {
       const key = dialogKey(d.account_id, d.peer_id);
-      next[key] = { account_id: d.account_id, peer_id: d.peer_id };
+      nextTargets[key] = { account_id: d.account_id, peer_id: d.peer_id };
+      nextMeta[key] = { title: d.title, chatType: d.chat_type };
     }
-    set({ selectedTargets: next });
+    set({ selectedTargets: nextTargets, selectedDialogMeta: nextMeta });
   },
 
-  clearSelection: () => set({ selectedTargets: {} }),
+  clearSelection: () =>
+    set({ selectedTargets: {}, selectedDialogMeta: {}, dialogOverrides: {} }),
+
+  removeSelectedTarget: (key) => {
+    const prevTargets = get().selectedTargets;
+    if (!prevTargets[key]) {
+      return;
+    }
+    const nextTargets = { ...prevTargets };
+    const nextMeta = { ...get().selectedDialogMeta };
+    const nextOverrides = { ...get().dialogOverrides };
+    delete nextTargets[key];
+    delete nextMeta[key];
+    delete nextOverrides[key];
+    set({
+      selectedTargets: nextTargets,
+      selectedDialogMeta: nextMeta,
+      dialogOverrides: nextOverrides,
+    });
+  },
+
+  setExportDatePreset: (exportDatePreset) => {
+    set({ exportDatePreset });
+    persistPrefsFromState(get());
+  },
+
+  setExportCustomDateRange: (exportCustomStartDate, exportCustomEndDate) => {
+    set({
+      exportCustomStartDate,
+      exportCustomEndDate,
+      exportDatePreset: "custom",
+    });
+    persistPrefsFromState(get());
+  },
+
+  setDialogOverride: (key, patch) => {
+    const prev = get().dialogOverrides;
+    const current: DialogExportOverride = prev[key] ?? { ...DEFAULT_DIALOG_OVERRIDE };
+    const merged: DialogExportOverride = {
+      ...current,
+      ...patch,
+      maxFileSizeMb:
+        patch.maxFileSizeMb === undefined
+          ? current.maxFileSizeMb
+          : patch.maxFileSizeMb === null
+            ? null
+            : sanitizeMaxFileSizeMb(patch.maxFileSizeMb),
+    };
+    const next = { ...prev };
+    if (hasDialogOverride(merged)) {
+      next[key] = merged;
+    } else {
+      delete next[key];
+    }
+    set({ dialogOverrides: next });
+  },
+
+  resetDialogOverride: (key) => {
+    const prev = get().dialogOverrides;
+    if (!prev[key]) {
+      return;
+    }
+    const next = { ...prev };
+    delete next[key];
+    set({ dialogOverrides: next });
+  },
+
+  resetAllDialogOverrides: () => set({ dialogOverrides: {} }),
 
   setExportOutputDir: (exportOutputDir) => {
     set({ exportOutputDir });
@@ -478,6 +598,8 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
           clients,
           state.selectedAccountIds,
           state.selectedTargets,
+          state.selectedDialogMeta,
+          state.dialogOverrides,
         );
         return {
           clients,
@@ -487,6 +609,8 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
             : (clients[0]?.id ?? null),
           selectedAccountIds: pruned.selectedAccountIds,
           selectedTargets: pruned.selectedTargets,
+          selectedDialogMeta: pruned.selectedDialogMeta,
+          dialogOverrides: pruned.dialogOverrides,
         };
       });
     } catch (err) {
@@ -509,6 +633,8 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
           clients,
           state.selectedAccountIds,
           state.selectedTargets,
+          state.selectedDialogMeta,
+          state.dialogOverrides,
         );
         return {
           clients,
@@ -516,6 +642,8 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
           selectedClientId: state.selectedClientId ?? (clients[0]?.id ?? null),
           selectedAccountIds: pruned.selectedAccountIds,
           selectedTargets: pruned.selectedTargets,
+          selectedDialogMeta: pruned.selectedDialogMeta,
+          dialogOverrides: pruned.dialogOverrides,
         };
       });
     } catch (err) {
@@ -620,13 +748,28 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
         keyword: keyword.trim() || null,
       });
       if (seq === latestQuerySeq) {
-        set((state) => ({
-          dialogs,
-          querying: false,
-          knownFolders: isUnfiltered
-            ? collectSortedFolders(dialogs)
-            : mergeSortedFolders(state.knownFolders, dialogs),
-        }));
+        set((state) => {
+          let metaChanged = false;
+          const nextMeta = { ...state.selectedDialogMeta };
+          for (const d of dialogs) {
+            const key = dialogKey(d.account_id, d.peer_id);
+            if (state.selectedTargets[key]) {
+              const cur = nextMeta[key];
+              if (!cur || cur.title !== d.title || cur.chatType !== d.chat_type) {
+                nextMeta[key] = { title: d.title, chatType: d.chat_type };
+                metaChanged = true;
+              }
+            }
+          }
+          return {
+            dialogs,
+            querying: false,
+            selectedDialogMeta: metaChanged ? nextMeta : state.selectedDialogMeta,
+            knownFolders: isUnfiltered
+              ? collectSortedFolders(dialogs)
+              : mergeSortedFolders(state.knownFolders, dialogs),
+          };
+        });
       }
     } catch (err) {
       if (seq === latestQuerySeq) {
@@ -810,8 +953,8 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
       return;
     }
 
-    const targets = Object.values(state.selectedTargets);
-    if (targets.length === 0) {
+    const targetEntries = Object.entries(state.selectedTargets);
+    if (targetEntries.length === 0) {
       set({
         bannerError: {
           code: "invalid_input",
@@ -835,20 +978,82 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
     }
 
     const { start_ts, end_ts } = resolveDatePresetRange(
-      state.datePreset,
-      state.customStartDate,
-      state.customEndDate,
+      state.exportDatePreset,
+      state.exportCustomStartDate,
+      state.exportCustomEndDate,
     );
     if (start_ts !== null && end_ts !== null && start_ts > end_ts) {
       set({
         bannerError: {
           code: "invalid_input",
-          message: "开始日期不能晚于结束日期",
+          message: "默认导出开始日期不能晚于结束日期",
           detail: null,
           retryable: false,
         },
       });
       return;
+    }
+
+    const targets: ExportTarget[] = [];
+    for (const [key, baseTarget] of targetEntries) {
+      const override = state.dialogOverrides[key];
+      if (!override || !hasDialogOverride(override)) {
+        targets.push({
+          account_id: baseTarget.account_id,
+          peer_id: baseTarget.peer_id,
+        });
+        continue;
+      }
+
+      const payloadOverrides: ExportTargetOverrides = {};
+      if (override.datePreset !== "inherit") {
+        const range = resolveDatePresetRange(
+          override.datePreset,
+          override.customStartDate,
+          override.customEndDate,
+        );
+        if (
+          range.start_ts !== null &&
+          range.end_ts !== null &&
+          range.start_ts > range.end_ts
+        ) {
+          const title =
+            state.selectedDialogMeta[key]?.title ??
+            state.dialogs.find((d) => dialogKey(d.account_id, d.peer_id) === key)
+              ?.title ??
+            String(baseTarget.peer_id);
+          set({
+            bannerError: {
+              code: "invalid_input",
+              message: `会话「${title}」的自定义开始日期不能晚于结束日期`,
+              detail: null,
+              retryable: false,
+            },
+          });
+          return;
+        }
+        payloadOverrides.date_range = {
+          start_ts: range.start_ts,
+          end_ts: range.end_ts,
+        };
+      }
+      if (override.mediaPolicy !== "inherit") {
+        payloadOverrides.media_policy = override.mediaPolicy;
+      }
+      if (override.maxFileSizeMb !== null) {
+        payloadOverrides.max_file_size_mb = sanitizeMaxFileSizeMb(
+          override.maxFileSizeMb,
+        );
+      }
+      if (override.incremental !== null) {
+        payloadOverrides.incremental = override.incremental;
+      }
+
+      targets.push({
+        account_id: baseTarget.account_id,
+        peer_id: baseTarget.peer_id,
+        overrides: payloadOverrides,
+      });
     }
 
     set({

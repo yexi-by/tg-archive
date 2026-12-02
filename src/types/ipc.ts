@@ -76,9 +76,22 @@ export interface SyncDialogsRequest {
   force_close_running: boolean;
 }
 
+export interface ExportDateRangeOverride {
+  start_ts: number | null;
+  end_ts: number | null;
+}
+
+export interface ExportTargetOverrides {
+  date_range?: ExportDateRangeOverride | null;
+  media_policy?: MediaPolicy | null;
+  max_file_size_mb?: number | null;
+  incremental?: boolean | null;
+}
+
 export interface ExportTarget {
   account_id: string;
   peer_id: number;
+  overrides?: ExportTargetOverrides | null;
 }
 
 export interface ExportTaskRequest {
@@ -233,5 +246,22 @@ export type DatePreset =
   | "last_30_days"
   | "custom"
   | "all";
+
+export type OverrideDatePreset = DatePreset | "inherit";
+export type OverrideMediaPolicy = MediaPolicy | "inherit";
+
+export interface DialogExportOverride {
+  datePreset: OverrideDatePreset;
+  customStartDate: string;
+  customEndDate: string;
+  mediaPolicy: OverrideMediaPolicy;
+  maxFileSizeMb: number | null;
+  incremental: boolean | null;
+}
+
+export interface SelectedDialogMeta {
+  title: string;
+  chatType: ChatType;
+}
 
 export type ActiveView = "workspace" | "history";

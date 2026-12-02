@@ -94,11 +94,16 @@ function resetStore() {
     selectedFolder: null,
     knownFolders: [],
     selectedTargets: {},
+    selectedDialogMeta: {},
+    dialogOverrides: {},
     syncing: false,
     syncingClientId: null,
     cancellingSync: false,
     syncStatusText: null,
     syncProgress: null,
+    exportDatePreset: "all",
+    exportCustomStartDate: "",
+    exportCustomEndDate: "",
     exportOutputDir: "",
     mediaPolicy: "documents_and_images",
     maxFileSizeMb: 50,
@@ -130,6 +135,9 @@ describe("本地偏好持久化与格式化工具", () => {
   it("正常持久化有效界面偏好，并在存储 JSON 损坏时安全回退默认值", () => {
     saveUiPreferences({
       themeMode: "dark",
+      exportDatePreset: "last_30_days",
+      exportCustomStartDate: "2026-10-01",
+      exportCustomEndDate: "2026-10-31",
       exportOutputDir: "D:\\exports",
       mediaPolicy: "images_only",
       maxFileSizeMb: 128,
@@ -140,6 +148,7 @@ describe("本地偏好持久化与格式化工具", () => {
     });
     const loaded = loadUiPreferences();
     expect(loaded.themeMode).toBe("dark");
+    expect(loaded.exportDatePreset).toBe("last_30_days");
     expect(loaded.exportOutputDir).toBe("D:\\exports");
     expect(loaded.mediaPolicy).toBe("images_only");
     expect(loaded.maxFileSizeMb).toBe(128);
@@ -148,6 +157,7 @@ describe("本地偏好持久化与格式化工具", () => {
     window.localStorage.setItem("tg-archive:ui-preferences:v1", "{bad-json");
     const fallback = loadUiPreferences();
     expect(fallback.themeMode).toBe("system");
+    expect(fallback.exportDatePreset).toBe("all");
     expect(fallback.maxFileSizeMb).toBe(50);
   });
 
@@ -300,5 +310,72 @@ describe("appStore 状态流转与回归防护", () => {
     await p1;
 
     expect(useAppStore.getState().dialogs.map((d) => d.title)).toEqual(["最新结果"]);
+  });
+
+  it("列表活跃日期筛选与导出消息日期范围解耦，且支持单会话独立策略覆盖与校验", async () => {
+    const dlgA = sampleDialog("client_a:10001", 9001, "技术交流群");
+    const dlgB = sampleDialog("client_a:10001", 9002, "日常水群");
+    useAppStore.setState({
+      datePreset: "this_month", // 列表仅筛选本月活跃会话
+      exportDatePreset: "all", // 导出默认仍应为全部时间
+      exportOutputDir: "D:\\exports",
+      dialogs: [dlgA, dlgB],
+    });
+    useAppStore.getState().toggleDialogSelection(dlgA);
+    useAppStore.getState().toggleDialogSelection(dlgB);
+
+    const keyA = dialogKey(dlgA.account_id, dlgA.peer_id);
+    // 先验证单会话非法自定义日期会在前端提前拦截并提示具体群名
+    useAppStore.getState().setDialogOverride(keyA, {
+      datePreset: "custom",
+      customStartDate: "2026-12-31",
+      customEndDate: "2026-11-01",
+    });
+    await useAppStore.getState().startExport();
+    expect(mockTauri.startExportTask).not.toHaveBeenCalled();
+    expect(useAppStore.getState().bannerError?.message).toContain("技术交流群");
+
+    // 修正为合法的单会话独立策略：限定时间段 + 仅图片 + 不限体积 + 开启增量
+    useAppStore.getState().setDialogOverride(keyA, {
+      datePreset: "custom",
+      customStartDate: "2026-11-01",
+      customEndDate: "2026-11-30",
+      mediaPolicy: "images_only",
+      maxFileSizeMb: 0,
+      incremental: true,
+    });
+
+    mockTauri.startExportTask.mockResolvedValueOnce({
+      run_id: "run_ovr_1",
+      started_at: 100,
+      finished_at: 105,
+      output_dir: "D:\\exports\\run_ovr_1",
+      total_dialogs: 2,
+      exported_dialogs: 2,
+      failed_dialogs: 0,
+      total_messages: 10,
+      total_media: 2,
+      status: "completed",
+      errors: [],
+    });
+
+    await useAppStore.getState().startExport();
+    expect(mockTauri.startExportTask).toHaveBeenCalledTimes(1);
+    const reqArg = mockTauri.startExportTask.mock.calls[0][0];
+    // 列表筛选为“本月”，但导出全局范围保持“全部时间”
+    expect(reqArg.start_ts).toBeNull();
+    expect(reqArg.end_ts).toBeNull();
+    expect(reqArg.targets).toHaveLength(2);
+    expect(reqArg.targets[0].peer_id).toBe(9001);
+    expect(reqArg.targets[0].overrides?.media_policy).toBe("images_only");
+    expect(reqArg.targets[0].overrides?.max_file_size_mb).toBe(0);
+    expect(reqArg.targets[0].overrides?.incremental).toBe(true);
+    expect(reqArg.targets[0].overrides?.date_range?.start_ts).not.toBeNull();
+    expect(reqArg.targets[0].overrides?.date_range?.end_ts).not.toBeNull();
+    // 群 B 未设置覆写，不携带多余 overrides 字段
+    expect(reqArg.targets[1]).toEqual({
+      account_id: "client_a:10001",
+      peer_id: 9002,
+    });
   });
 });

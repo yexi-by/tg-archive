@@ -19,12 +19,12 @@ use crate::db::Store;
 use crate::discovery::{AcquireOptions, ProcessGuard, resolve_roaming_appdata_dir};
 use crate::error::{AppError, AppResult};
 use crate::formatter::{
-    AttachmentStatus, BundleAttachment, BundleConfig, BundleDialogData, BundleMessage,
-    DialogBundleLayout, ExportBundleWriter, SpeakerInfo, sanitize_media_filename,
+    AttachmentStatus, BundleAttachment, BundleConfig, BundleDialogData, BundleDialogWindowOverride,
+    BundleMessage, DialogBundleLayout, ExportBundleWriter, SpeakerInfo, sanitize_media_filename,
 };
 use crate::models::{
     AccountSlot, ChatType, ClientWithAccounts, DialogItem, DialogQueryFilter, ExportProgressEvent,
-    ExportRunSummary, ExportTarget, ExportTaskRequest, ExportWatermark,
+    ExportRunSummary, ExportTarget, ExportTaskRequest, ExportWatermark, MediaPolicy,
 };
 
 use super::client_factory::{
@@ -50,6 +50,7 @@ const MAX_FLOOD_WAIT_ATTEMPTS: usize = 3;
 const DEFAULT_MEDIA_CONCURRENCY: usize = 3;
 const CANCEL_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(800);
 const FINISH_TAKEOUT_TIMEOUT: Duration = Duration::from_millis(800);
+const POST_DISCONNECT_DRAIN_DELAY: Duration = Duration::from_millis(300);
 const MAX_ARCHIVE_DIALOGS_LIMIT: i32 = 100;
 
 pub trait ExportProgressSink: Send + Sync {
@@ -111,10 +112,48 @@ pub fn deduplicate_export_targets(targets: &[ExportTarget]) -> Vec<ExportTarget>
     deduped
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedExportTarget {
+    peer_id: i64,
+    start_ts: Option<i64>,
+    end_ts: Option<i64>,
+    incremental: bool,
+    media_policy: MediaPolicy,
+    max_file_size_mb: u32,
+}
+
+impl ResolvedExportTarget {
+    fn resolve(req: &ExportTaskRequest, target: &ExportTarget) -> AppResult<Self> {
+        let overrides = target.overrides.as_ref();
+        let (start_ts, end_ts) = match overrides.and_then(|o| o.date_range.as_ref()) {
+            Some(range) => (range.start_ts, range.end_ts),
+            None => (req.start_ts, req.end_ts),
+        };
+        if let (Some(s), Some(e)) = (start_ts, end_ts)
+            && s > e
+        {
+            return Err(AppError::InvalidInput(format!(
+                "会话 {} 的开始时间戳（{s}）不能晚于结束时间戳（{e}）",
+                target.peer_id
+            )));
+        }
+        Ok(Self {
+            peer_id: target.peer_id,
+            start_ts,
+            end_ts,
+            incremental: overrides.and_then(|o| o.incremental).unwrap_or(req.incremental),
+            media_policy: overrides.and_then(|o| o.media_policy).unwrap_or(req.media_policy),
+            max_file_size_mb: overrides
+                .and_then(|o| o.max_file_size_mb)
+                .unwrap_or(req.max_file_size_mb),
+        })
+    }
+}
+
 #[derive(Debug)]
 struct AccountBatch {
     slot: AccountSlot,
-    peer_ids: Vec<i64>,
+    targets: Vec<ResolvedExportTarget>,
     session: Option<TdataAccountSession>,
 }
 
@@ -176,6 +215,7 @@ fn plan_export_batches(store: &Store, req: &ExportTaskRequest) -> AppResult<Plan
     let mut seen_account_ids: HashSet<String> = HashSet::new();
 
     for target in &deduped {
+        let resolved_target = ResolvedExportTarget::resolve(req, target)?;
         let slot = accounts_by_id.get(&target.account_id).ok_or_else(|| {
             AppError::NotFound(format!("account {} not found in store", target.account_id))
         })?;
@@ -209,14 +249,14 @@ fn plan_export_batches(store: &Store, req: &ExportTaskRequest) -> AppResult<Plan
                 account_idx_by_client.insert(acc_key, idx);
                 batches[c_idx].accounts.push(AccountBatch {
                     slot: slot.clone(),
-                    peer_ids: Vec::new(),
+                    targets: Vec::new(),
                     session: None,
                 });
                 idx
             }
         };
 
-        batches[c_idx].accounts[a_idx].peer_ids.push(target.peer_id);
+        batches[c_idx].accounts[a_idx].targets.push(resolved_target);
     }
 
     let cached_list = store.query_dialogs(&DialogQueryFilter {
@@ -415,7 +455,8 @@ async fn export_batch_with_unlock_hook(
                 let err_msg = err.to_string();
                 state.errors.push(err_msg.clone());
                 for acc_batch in &client_batch.accounts {
-                    for &peer_id in &acc_batch.peer_ids {
+                    for target in &acc_batch.targets {
+                        let peer_id = target.peer_id;
                         let dialog = fallback_dialog_item(&acc_batch.slot.id, peer_id, &cached_dialogs);
                         state.failed_dialogs += 1;
                         state.dialog_index += 1;
@@ -451,7 +492,8 @@ async fn export_batch_with_unlock_hook(
                 let err_msg = format!("missing unlocked session for account {}", acc_batch.slot.id);
                 state.errors.push(err_msg.clone());
                 writer.record_run_error(&err_msg);
-                for &peer_id in &acc_batch.peer_ids {
+                for target in &acc_batch.targets {
+                    let peer_id = target.peer_id;
                     let dialog = fallback_dialog_item(&acc_batch.slot.id, peer_id, &cached_dialogs);
                     state.failed_dialogs += 1;
                     state.dialog_index += 1;
@@ -480,7 +522,8 @@ async fn export_batch_with_unlock_hook(
                 Err(err) => {
                     let err_msg = err.to_string();
                     state.errors.push(err_msg.clone());
-                    for &peer_id in &acc_batch.peer_ids {
+                    for target in &acc_batch.targets {
+                        let peer_id = target.peer_id;
                         let dialog =
                             fallback_dialog_item(&acc_batch.slot.id, peer_id, &cached_dialogs);
                         state.failed_dialogs += 1;
@@ -507,9 +550,8 @@ async fn export_batch_with_unlock_hook(
                 store,
                 &handle,
                 &acc_batch.slot,
-                &acc_batch.peer_ids,
+                &acc_batch.targets,
                 &cached_dialogs,
-                req,
                 &mut writer,
                 &mut state,
                 sink,
@@ -534,7 +576,8 @@ async fn export_batch_with_unlock_hook(
                 writer.record_run_error(&err_msg);
                 let already_accounted = (state.exported_dialogs + state.failed_dialogs)
                     .saturating_sub(accounted_before);
-                for &peer_id in acc_batch.peer_ids.iter().skip(already_accounted) {
+                for target in acc_batch.targets.iter().skip(already_accounted) {
+                    let peer_id = target.peer_id;
                     let dialog = fallback_dialog_item(&acc_batch.slot.id, peer_id, &cached_dialogs);
                     state.failed_dialogs += 1;
                     state.dialog_index += 1;
@@ -554,6 +597,10 @@ async fn export_batch_with_unlock_hook(
             }
         }
 
+        if lease.will_relaunch() {
+            // 断开连接后留出短暂 TCP FIN 排空窗口，避免原客户端立刻重连触发 auth_key 冲突。
+            tokio::time::sleep(POST_DISCONNECT_DRAIN_DELAY).await;
+        }
         let relaunched = lease.release().unwrap_or(false);
         sink.emit(ExportProgressEvent::ClientRestored {
             client_id: client_batch.client.id,
@@ -632,16 +679,16 @@ async fn export_account_dialogs(
     store: &Store,
     handle: &TelegramSessionHandle,
     slot: &AccountSlot,
-    peer_ids: &[i64],
+    targets: &[ResolvedExportTarget],
     cached_dialogs: &HashMap<(String, i64), DialogItem>,
-    req: &ExportTaskRequest,
     writer: &mut ExportBundleWriter,
     state: &mut RunAccumulator,
     sink: &dyn ExportProgressSink,
     cancel: &CancellationToken,
 ) -> AppResult<()> {
+    let peer_ids: Vec<i64> = targets.iter().map(|t| t.peer_id).collect();
     let resolved_peers =
-        resolve_account_peers(handle, slot, peer_ids, cached_dialogs, cancel).await?;
+        resolve_account_peers(handle, slot, &peer_ids, cached_dialogs, cancel).await?;
     let driver = LiveTelegramDriver { handle };
     let media_downloader = Arc::new(LiveMediaDownloader {
         client: handle.client().clone(),
@@ -650,11 +697,12 @@ async fn export_account_dialogs(
     let media_semaphore = Arc::new(Semaphore::new(DEFAULT_MEDIA_CONCURRENCY));
     let mut account_failed = 0usize;
 
-    for &peer_id in peer_ids {
+    for target in targets {
         if cancel.is_cancelled() {
             return Err(AppError::Cancelled);
         }
 
+        let peer_id = target.peer_id;
         state.dialog_index += 1;
         let current_idx = state.dialog_index;
         let resolved = resolved_peers.get(&peer_id);
@@ -711,7 +759,7 @@ async fn export_account_dialogs(
             &mut takeout,
             slot,
             peer_info,
-            req,
+            target,
             &layout,
             &media_semaphore,
             writer,
@@ -769,7 +817,7 @@ async fn export_single_dialog<D: HistoryRpcDriver, M: MediaDownloadDriver + 'sta
     takeout: &mut TakeoutSession,
     slot: &AccountSlot,
     peer_info: &ResolvedTargetPeer,
-    req: &ExportTaskRequest,
+    target: &ResolvedExportTarget,
     layout: &DialogBundleLayout,
     media_semaphore: &Arc<Semaphore>,
     writer: &mut ExportBundleWriter,
@@ -777,7 +825,7 @@ async fn export_single_dialog<D: HistoryRpcDriver, M: MediaDownloadDriver + 'sta
     sink: &dyn ExportProgressSink,
     cancel: &CancellationToken,
 ) -> AppResult<(u64, u64)> {
-    let watermark_before = if req.incremental {
+    let watermark_before = if target.incremental {
         store
             .get_watermark(&slot.id, peer_info.dialog.peer_id)?
             .map(|w| w.last_exported_msg_id)
@@ -802,8 +850,8 @@ async fn export_single_dialog<D: HistoryRpcDriver, M: MediaDownloadDriver + 'sta
         slot,
         &peer_info.dialog,
         peer_info.peer_ref,
-        req.start_ts,
-        req.end_ts,
+        target.start_ts,
+        target.end_ts,
         watermark_before,
         Some(&progress_cb),
         cancel,
@@ -827,10 +875,10 @@ async fn export_single_dialog<D: HistoryRpcDriver, M: MediaDownloadDriver + 'sta
 
         if let Some(parsed) = inspect_message_media(raw_media) {
             match should_download_media(
-                req.media_policy,
+                target.media_policy,
                 parsed.class,
                 parsed.size_bytes,
-                req.max_file_size_mb,
+                target.max_file_size_mb,
             ) {
                 Ok(()) => {
                     let safe_name = sanitize_media_filename(
@@ -1000,6 +1048,11 @@ async fn export_single_dialog<D: HistoryRpcDriver, M: MediaDownloadDriver + 'sta
         attachments: all_attachments,
         watermark_before_msg_id: watermark_before,
         watermark_after_msg_id: watermark_after,
+        export_window: Some(BundleDialogWindowOverride {
+            start_ts: target.start_ts,
+            end_ts: target.end_ts,
+            incremental: target.incremental,
+        }),
     };
 
     writer.write_dialog_bundle(layout, &bundle_data)?;

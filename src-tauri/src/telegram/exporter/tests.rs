@@ -156,6 +156,7 @@ async fn validates_inputs_deduplicates_targets_and_groups_by_client() {
         targets: vec![ExportTarget {
             account_id: "c1:100001".to_string(),
             peer_id: -1001234567890,
+            overrides: None,
         }],
         output_dir: "   ".to_string(),
         ..base_req.clone()
@@ -170,6 +171,7 @@ async fn validates_inputs_deduplicates_targets_and_groups_by_client() {
         targets: vec![ExportTarget {
             account_id: "c1:100001".to_string(),
             peer_id: -1001234567890,
+            overrides: None,
         }],
         start_ts: Some(200),
         end_ts: Some(100),
@@ -180,11 +182,40 @@ async fn validates_inputs_deduplicates_targets_and_groups_by_client() {
         Err(AppError::InvalidInput(_))
     ));
 
+    // 单会话覆盖起止时间倒置
+    let bad_override_dates = ExportTaskRequest {
+        targets: vec![ExportTarget {
+            account_id: "c1:100001".to_string(),
+            peer_id: -1001234567890,
+            overrides: Some(crate::models::ExportTargetOverrides {
+                date_range: Some(crate::models::ExportDateRangeOverride {
+                    start_ts: Some(300),
+                    end_ts: Some(150),
+                }),
+                ..Default::default()
+            }),
+        }],
+        ..base_req.clone()
+    };
+    assert!(matches!(
+        export_batch(
+            &store,
+            &vault,
+            &guard,
+            &bad_override_dates,
+            &sink,
+            CancellationToken::new()
+        )
+        .await,
+        Err(AppError::InvalidInput(_))
+    ));
+
     // 未知账号 ID
     let unknown_acc = ExportTaskRequest {
         targets: vec![ExportTarget {
             account_id: "missing:999".to_string(),
             peer_id: -1001234567890,
+            overrides: None,
         }],
         ..base_req.clone()
     };
@@ -193,20 +224,33 @@ async fn validates_inputs_deduplicates_targets_and_groups_by_client() {
         Err(AppError::NotFound(_))
     ));
 
-    // 目标去重与按客户端确定性分组
+    // 目标去重、按客户端确定性分组及单会话策略解析
     let grouped_req = ExportTaskRequest {
+        start_ts: Some(1_000),
+        end_ts: Some(2_000),
         targets: vec![
             ExportTarget {
                 account_id: "c1:100001".to_string(),
                 peer_id: -1001234567890,
+                overrides: Some(crate::models::ExportTargetOverrides {
+                    date_range: Some(crate::models::ExportDateRangeOverride {
+                        start_ts: None,
+                        end_ts: None,
+                    }),
+                    media_policy: Some(MediaPolicy::ImagesOnly),
+                    max_file_size_mb: Some(0),
+                    incremental: Some(true),
+                }),
             },
             ExportTarget {
                 account_id: "c1:100001".to_string(),
                 peer_id: -1001234567890,
+                overrides: None,
             },
             ExportTarget {
                 account_id: "c1:100002".to_string(),
                 peer_id: 555_001,
+                overrides: None,
             },
         ],
         ..base_req
@@ -215,8 +259,28 @@ async fn validates_inputs_deduplicates_targets_and_groups_by_client() {
     assert_eq!(planned.total_dialogs, 2);
     assert_eq!(planned.batches.len(), 1);
     assert_eq!(planned.batches[0].accounts.len(), 2);
-    assert_eq!(planned.batches[0].accounts[0].peer_ids, vec![-1001234567890]);
-    assert_eq!(planned.batches[0].accounts[1].peer_ids, vec![555_001]);
+    assert_eq!(
+        planned.batches[0].accounts[0].targets,
+        vec![ResolvedExportTarget {
+            peer_id: -1001234567890,
+            start_ts: None,
+            end_ts: None,
+            incremental: true,
+            media_policy: MediaPolicy::ImagesOnly,
+            max_file_size_mb: 0,
+        }]
+    );
+    assert_eq!(
+        planned.batches[0].accounts[1].targets,
+        vec![ResolvedExportTarget {
+            peer_id: 555_001,
+            start_ts: Some(1_000),
+            end_ts: Some(2_000),
+            incremental: false,
+            media_policy: MediaPolicy::DocumentsAndImages,
+            max_file_size_mb: 10,
+        }]
+    );
 }
 
 #[tokio::test]
@@ -282,6 +346,7 @@ async fn fails_fast_on_passcode_before_closing_running_client() {
         targets: vec![ExportTarget {
             account_id: "c_locked:100001".to_string(),
             peer_id: 555_001,
+            overrides: None,
         }],
         start_ts: None,
         end_ts: None,
@@ -1021,6 +1086,7 @@ async fn cancellation_aborts_under_3s_relaunches_client_and_preserves_watermarks
         targets: vec![ExportTarget {
             account_id: "c_cancel:100001".to_string(),
             peer_id: -1001234567890,
+            overrides: None,
         }],
         start_ts: None,
         end_ts: None,
@@ -1230,21 +1296,13 @@ async fn download_media_concurrency_skip_existing_error_isolation_and_cancel_cle
     let cancel = CancellationToken::new();
     let mut takeout = TakeoutSession::init(&driver, &cancel).await.unwrap();
 
-    let req = ExportTaskRequest {
-        targets: vec![ExportTarget {
-            account_id: slot.id.clone(),
-            peer_id: dialog.peer_id,
-        }],
+    let target = ResolvedExportTarget {
+        peer_id: dialog.peer_id,
         start_ts: None,
         end_ts: None,
         incremental: true,
         media_policy: MediaPolicy::DocumentsAndImages,
         max_file_size_mb: 10,
-        export_markdown: true,
-        export_jsonl: true,
-        output_dir: temp.path().to_string_lossy().into_owned(),
-        timezone_offset_minutes: 480,
-        force_close_running: false,
     };
     let bundle_config = BundleConfig {
         run_id: "run_media_test".to_string(),
@@ -1303,7 +1361,7 @@ async fn download_media_concurrency_skip_existing_error_isolation_and_cancel_cle
         &mut takeout,
         &slot,
         &peer_info,
-        &req,
+        &target,
         &layout,
         &sem,
         &mut writer,
@@ -1462,4 +1520,163 @@ async fn media_download_retries_multiple_short_flood_waits_up_to_limit() {
     assert_eq!(outcomes.len(), 1);
     assert_eq!(outcomes[0].result.as_deref(), Ok("media/1_retry.pdf"));
     assert_eq!(fs::read(&final_path).expect("read final"), b"recovered-payload");
+}
+
+#[tokio::test]
+async fn per_dialog_override_applies_window_and_media_policy_to_bundle() {
+    let store = Store::open_in_memory().expect("open store");
+    let temp = TempDir::new().expect("temp");
+    seed_store_client(&store, "c_ovr", temp.path(), &[100_001]);
+    let slot = AccountSlot {
+        id: "c_ovr:100001".to_string(),
+        client_id: "c_ovr".to_string(),
+        slot_index: 0,
+        user_id: 100_001,
+        dc_id: 2,
+        display_name: Some("Alice".to_string()),
+        username: Some("alice".to_string()),
+        phone_masked: None,
+        last_synced_at: None,
+    };
+    let dialog = DialogItem {
+        account_id: slot.id.clone(),
+        peer_id: -1_000_000_009_001,
+        title: "独立策略群".to_string(),
+        username: None,
+        chat_type: ChatType::Supergroup,
+        folders: Vec::new(),
+        last_message_at: 1_764_500_000,
+        last_message_preview: String::new(),
+        unread_count: 0,
+        synced_at: 1_764_500_000,
+    };
+
+    let mut pages = HashMap::new();
+    pages.insert(
+        0,
+        Ok(tl::enums::messages::Messages::Messages(
+            tl::types::messages::Messages {
+                messages: vec![
+                    make_raw_msg_with_media(
+                        22,
+                        1_764_460_000,
+                        "窗口内消息",
+                        make_raw_doc_media(9, "report.pdf", 24),
+                    ),
+                    make_raw_msg(
+                        21,
+                        1_764_300_000, // 早于单会话覆写的 start_ts
+                        Some(100_002),
+                        false,
+                        false,
+                        None,
+                        "窗口外早期消息",
+                        None,
+                        None,
+                        None,
+                    ),
+                ],
+                topics: Vec::new(),
+                chats: Vec::new(),
+                users: vec![make_tl_user(100_002, "Bob", Some("bob_dev"))],
+            },
+        )),
+    );
+    let driver = MockDriver {
+        init_result: Ok(55),
+        history_pages: Mutex::new(Vec::new()),
+        pages_by_offset: pages,
+        reject_takeout_on_offset: None,
+        replies_map: HashMap::new(),
+        finish_called: AtomicBool::new(false),
+        delay_per_page: Duration::ZERO,
+    };
+    let cancel = CancellationToken::new();
+    let mut takeout = TakeoutSession::init(&driver, &cancel).await.unwrap();
+
+    // 全局配置为全量时间 + 下载文档与图片，但该会话覆写为指定时间窗 + 仅文本与元数据
+    let bundle_config = BundleConfig {
+        run_id: "run_ovr".to_string(),
+        started_at: 1_764_500_000,
+        start_ts: None,
+        end_ts: None,
+        incremental: false,
+        media_policy: MediaPolicy::DocumentsAndImages,
+        max_file_size_mb: 50,
+        export_markdown: true,
+        export_jsonl: true,
+        output_dir: temp.path().to_path_buf(),
+        timezone_offset_minutes: 0,
+    };
+    let mut writer = ExportBundleWriter::new(bundle_config).expect("writer");
+    let layout = writer.allocate_dialog_layout(&slot, &dialog).expect("layout");
+    let downloader = Arc::new(MockMediaDownloader {
+        active: AtomicUsize::new(0),
+        max_observed: AtomicUsize::new(0),
+        invoked_doc_ids: Mutex::new(Vec::new()),
+        fail_doc_id: None,
+        delay: Duration::ZERO,
+        payload_size: 24,
+        on_part_written: None,
+    });
+    let sem = Arc::new(Semaphore::new(2));
+    let state = RunAccumulator {
+        run_id: "run_ovr".to_string(),
+        started_at: 1_764_500_000,
+        bundle_root_str: writer.bundle_root().to_string_lossy().into_owned(),
+        total_dialogs: 1,
+        exported_dialogs: 0,
+        failed_dialogs: 0,
+        total_messages: 0,
+        total_media: 0,
+        dialog_index: 1,
+        errors: Vec::new(),
+        cancelled: false,
+    };
+    let sink = VecExportProgressSink::new();
+    let peer_info = ResolvedTargetPeer {
+        peer_ref: PeerId::channel_unchecked(9001).to_ambient_ref(),
+        dialog: dialog.clone(),
+    };
+    let target = ResolvedExportTarget {
+        peer_id: dialog.peer_id,
+        start_ts: Some(1_764_400_000),
+        end_ts: Some(1_764_500_000),
+        incremental: true,
+        media_policy: MediaPolicy::MetadataOnly,
+        max_file_size_mb: 50,
+    };
+
+    let (msgs, media) = export_single_dialog(
+        &store,
+        &driver,
+        &downloader,
+        &mut takeout,
+        &slot,
+        &peer_info,
+        &target,
+        &layout,
+        &sem,
+        &mut writer,
+        &state,
+        &sink,
+        &cancel,
+    )
+    .await
+    .expect("export with per-dialog override");
+
+    assert_eq!(msgs, 1);
+    assert_eq!(media, 0);
+    assert!(downloader.invoked_doc_ids.lock().unwrap().is_empty());
+
+    let manifest_raw = fs::read_to_string(&layout.manifest_path).expect("read manifest");
+    let manifest: serde_json::Value = serde_json::from_str(&manifest_raw).expect("parse manifest");
+    assert_eq!(manifest["export_window"]["start_ts"], 1_764_400_000);
+    assert_eq!(manifest["export_window"]["end_ts"], 1_764_500_000);
+    assert_eq!(manifest["export_window"]["incremental"], true);
+
+    let md = fs::read_to_string(&layout.markdown_path).expect("read markdown");
+    assert!(md.contains("窗口内消息"));
+    assert!(!md.contains("窗口外早期消息"));
+    assert!(!md.contains("- 时间范围: `all`"));
 }

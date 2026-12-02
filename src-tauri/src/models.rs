@@ -157,10 +157,32 @@ pub struct SyncDialogsRequest {
     pub force_close_running: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportDateRangeOverride {
+    #[serde(default)]
+    pub start_ts: Option<i64>,
+    #[serde(default)]
+    pub end_ts: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportTargetOverrides {
+    #[serde(default)]
+    pub date_range: Option<ExportDateRangeOverride>,
+    #[serde(default)]
+    pub media_policy: Option<MediaPolicy>,
+    #[serde(default)]
+    pub max_file_size_mb: Option<u32>,
+    #[serde(default)]
+    pub incremental: Option<bool>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportTarget {
     pub account_id: String,
     pub peer_id: i64,
+    #[serde(default)]
+    pub overrides: Option<ExportTargetOverrides>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

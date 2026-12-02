@@ -721,6 +721,10 @@ pub async fn sync_client_active_dialogs(
     }
     .await;
 
+    if lease.will_relaunch() {
+        // 断开连接后留出短暂 TCP FIN 排空窗口，避免原客户端立刻重连触发 auth_key 冲突。
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
     let release_res = lease.release();
     match sync_result {
         Ok(all_dialogs) => {

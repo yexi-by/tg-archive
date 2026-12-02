@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { AlertTriangle, Info, X } from "lucide-react";
+import { AlertTriangle, Info, ShieldAlert, X } from "lucide-react";
 import { ClientSettingsModal } from "./components/ClientSettingsModal";
 import { DialogListPane } from "./components/DialogListPane";
 import { ExportInspector } from "./components/ExportInspector";
@@ -29,6 +29,8 @@ const THEME_OPTIONS: ReadonlyArray<SegmentOption<ThemeMode>> = [
 export default function App() {
   const activeView = useAppStore((s) => s.activeView);
   const themeMode = useAppStore((s) => s.themeMode);
+  const syncing = useAppStore((s) => s.syncing);
+  const exporting = useAppStore((s) => s.exporting);
   const bannerError = useAppStore((s) => s.bannerError);
   const pendingRetryAction = useAppStore((s) => s.pendingRetryAction);
 
@@ -41,6 +43,15 @@ export default function App() {
   const isPreviewMode = !isTauriRuntimeAvailable();
   const isFirstThemeRender = useRef(true);
   const lastBannerRef = useRef<UiError | null>(null);
+  const lastBusyTaskRef = useRef<"sync" | "export">("export");
+
+  const sessionBusy = syncing || exporting;
+  if (exporting) {
+    lastBusyTaskRef.current = "export";
+  } else if (syncing) {
+    lastBusyTaskRef.current = "sync";
+  }
+  const busyTaskLabel = lastBusyTaskRef.current === "export" ? "导出" : "同步";
 
   if (bannerError) {
     lastBannerRef.current = bannerError;
@@ -129,6 +140,26 @@ export default function App() {
           </span>
         </div>
       )}
+
+      <Collapsible open={sessionBusy} className="shrink-0">
+        <div
+          role={sessionBusy ? "status" : undefined}
+          className="border-b px-4 py-2 flex items-center gap-2 text-xs"
+          style={{
+            backgroundColor: "var(--bg-warning-soft)",
+            borderColor: "var(--border-warning-soft)",
+            color: "var(--text-primary)",
+          }}
+        >
+          <ShieldAlert
+            className="w-4 h-4 shrink-0"
+            style={{ color: "var(--warning)" }}
+          />
+          <span className="font-medium leading-snug">
+            正在占用客户端会话执行{busyTaskLabel}：期间请勿手动打开同一个 Telegram 客户端，以免触发服务端安全下线；任务结束或取消后将自动恢复。
+          </span>
+        </div>
+      </Collapsible>
 
       <Collapsible open={bannerError !== null} className="shrink-0">
         {displayedBanner && (

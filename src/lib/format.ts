@@ -1,4 +1,10 @@
-import type { ChatType, DatePreset, MediaPolicy, ProxyMode } from "../types/ipc";
+import type {
+  ChatType,
+  DatePreset,
+  DialogExportOverride,
+  MediaPolicy,
+  ProxyMode,
+} from "../types/ipc";
 
 export const DATE_PRESET_OPTIONS: ReadonlyArray<{
   value: DatePreset;
@@ -11,6 +17,15 @@ export const DATE_PRESET_OPTIONS: ReadonlyArray<{
   { value: "last_30_days", label: "近 30 天" },
   { value: "custom", label: "自定义日期区间" },
 ];
+
+export const DATE_PRESET_SHORT_LABELS: Record<DatePreset, string> = {
+  all: "全部时间",
+  this_month: "本月",
+  last_month: "上月",
+  last_7_days: "近 7 天",
+  last_30_days: "近 30 天",
+  custom: "自定义",
+};
 
 export const CHAT_TYPE_LABELS: Record<ChatType, string> = {
   private_group: "私有群组",
@@ -38,6 +53,75 @@ export const MEDIA_POLICY_OPTIONS: ReadonlyArray<{
   { value: "documents_only", label: "仅文档" },
   { value: "metadata_only", label: "仅文本元数据" },
 ];
+
+export const MEDIA_POLICY_SHORT_LABELS: Record<MediaPolicy, string> = {
+  documents_and_images: "图片与文档",
+  all: "全部媒体",
+  images_only: "仅图片",
+  documents_only: "仅文档",
+  metadata_only: "仅文本",
+};
+
+export const DEFAULT_DIALOG_OVERRIDE: Readonly<DialogExportOverride> = Object.freeze({
+  datePreset: "inherit",
+  customStartDate: "",
+  customEndDate: "",
+  mediaPolicy: "inherit",
+  maxFileSizeMb: null,
+  incremental: null,
+});
+
+export function hasDialogOverride(
+  override: DialogExportOverride | undefined,
+): boolean {
+  if (!override) {
+    return false;
+  }
+  return (
+    override.datePreset !== "inherit" ||
+    override.mediaPolicy !== "inherit" ||
+    override.maxFileSizeMb !== null ||
+    override.incremental !== null
+  );
+}
+
+export function formatOverrideSummary(
+  override: DialogExportOverride | undefined,
+): string {
+  if (!override || !hasDialogOverride(override)) {
+    return "跟随默认";
+  }
+  const parts: string[] = [];
+  if (override.datePreset !== "inherit") {
+    if (override.datePreset === "custom") {
+      const start = override.customStartDate.trim();
+      const end = override.customEndDate.trim();
+      if (start && end) {
+        parts.push(`${start} ~ ${end}`);
+      } else if (start) {
+        parts.push(`${start} 起`);
+      } else if (end) {
+        parts.push(`至 ${end}`);
+      } else {
+        parts.push("自定义时间");
+      }
+    } else {
+      parts.push(DATE_PRESET_SHORT_LABELS[override.datePreset]);
+    }
+  }
+  if (override.mediaPolicy !== "inherit") {
+    parts.push(MEDIA_POLICY_SHORT_LABELS[override.mediaPolicy]);
+  }
+  if (override.maxFileSizeMb !== null) {
+    parts.push(
+      override.maxFileSizeMb === 0 ? "体积不限" : `≤${override.maxFileSizeMb}MB`,
+    );
+  }
+  if (override.incremental !== null) {
+    parts.push(override.incremental ? "增量" : "全量");
+  }
+  return parts.join(" · ");
+}
 
 export const PROXY_MODE_LABELS: Record<ProxyMode, string> = {
   system: "系统代理",

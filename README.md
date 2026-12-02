@@ -4,11 +4,11 @@
 
 ## 核心特性
 
-- **多客户端发现与进程守护**：自动识别本机默认目录（`%APPDATA%\Telegram Desktop\tdata`）、便携版目录、Windows `.lnk` 快捷方式（基于 `lnk` crate 解析）及运行中的客户端实例；按 `tdata` 目录隔离互斥，支持优雅关闭（`WM_CLOSE` → `WM_ENDSESSION`）并在任务结束或取消后按原参数自动重启原客户端。
+- **多客户端发现与进程守护**：自动识别本机默认目录（`%APPDATA%\Telegram Desktop\tdata`）、便携版目录、Windows `.lnk` 快捷方式（基于 `lnk` crate 解析）及运行中的客户端实例；按 `tdata` 目录隔离互斥，支持优雅关闭（`WM_CLOSE` → `WM_ENDSESSION`）并在任务结束或取消后留出连接排空缓冲自动重启原客户端，任务占用期间顶部自动警示避免手动双开。
 - **纯 Rust MTProto 核心与内存解锁**：直接读取本地 `tdata` 账号槽位并桥接为内存会话，支持本地密码（Local Passcode）内存解锁（密码仅存内存、不落盘）。
 - **网络与代理支持**：支持直连 / TUN、自动读取 Windows 系统代理（注册表 `ProxyServer` 与环境变量回退），以及按客户端配置自定义 `SOCKS5` 或 `HTTP CONNECT` 代理（内置轻量本地回环中继转发 HTTP 代理）。
-- **活跃会话同步与离线筛选**：支持日期预设（本月、上月、近 7 天、近 30 天、自定义区间、全部时间）、会话类型（私有群组、超级群组、普通群组、频道、私聊）、Telegram 分组文件夹与防抖关键词检索；同步阶段采用三阶段边界探测与非置顶安全早停，并依托 `%LOCALAPPDATA%\tg-archive\app.db` SQLite 缓存实现毫秒级本地筛选。
-- **批量导出与结构化归档**：优先尝试只读 `account.initTakeoutSession`，不可用时平滑降级为 `GetHistory`；支持增量水位线、媒体策略与文件体积上限、并发流式下载、实时进度及随时取消同步/导出，输出 `summary.json`、`manifest.json`、`chat.md`、`messages.jsonl` 与 `media/`。
+- **活跃会话同步与离线筛选**：支持日期预设（本月、上月、近 7 天、近 30 天、自定义区间、全部时间）、会话类型（私有群组、超级群组、普通群组、频道、私聊）、Telegram 分组文件夹与防抖关键词检索；列表日期仅筛选该时段内活跃的会话，不限制导出消息范围；依托 `%LOCALAPPDATA%\tg-archive\app.db` SQLite 缓存实现毫秒级本地筛选。
+- **批量导出与单会话独立策略**：优先尝试只读 `account.initTakeoutSession`，不可用时平滑降级为 `GetHistory`；导出消息默认覆盖全部时间，支持全局默认日期范围、媒体策略、单文件体积上限与增量水位线，并可针对单个已选会话单独覆写日期范围、媒体策略、体积上限与增量模式；输出 `summary.json`、`manifest.json`、`chat.md`、`messages.jsonl` 与 `media/`。
 - **双主题桌面工作台**：三栏式中文界面，支持浅色、深色与跟随系统主题、偏好持久化及完整键盘无障碍交互。
 
 ## 只读原则

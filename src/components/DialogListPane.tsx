@@ -6,7 +6,9 @@ import {
   CHAT_TYPE_ORDER,
   DATE_PRESET_OPTIONS,
   dialogKey,
+  formatOverrideSummary,
   formatTimestamp,
+  hasDialogOverride,
 } from "../lib/format";
 import { useAppStore } from "../stores/appStore";
 import { Collapsible } from "./MotionPrimitives";
@@ -25,6 +27,7 @@ export function DialogListPane() {
   const selectedFolder = useAppStore((s) => s.selectedFolder);
   const knownFolders = useAppStore((s) => s.knownFolders);
   const selectedTargets = useAppStore((s) => s.selectedTargets);
+  const dialogOverrides = useAppStore((s) => s.dialogOverrides);
 
   const setKeyword = useAppStore((s) => s.setKeyword);
   const setDatePreset = useAppStore((s) => s.setDatePreset);
@@ -213,10 +216,13 @@ export function DialogListPane() {
           </button>
         </div>
 
-        {/* 将日期预设与自定义日期区间放在同一块内，间距由 Collapsible 内部平滑展开/归零 */}
+        {/* 仅筛选该时间段内活跃的会话，不影响右侧导出消息日期范围 */}
         <div>
           <div
             ref={dateGroupRef}
+            role="group"
+            aria-label="按活跃时间筛选会话"
+            title="仅筛选该时间段内有消息活跃的会话；导出消息的日期范围请在右侧「导出配置」中设置"
             className="relative inline-flex flex-wrap items-center gap-0.5 rounded-lg p-0.5 border max-w-full"
             style={{
               backgroundColor: "var(--bg-window)",
@@ -416,6 +422,8 @@ export function DialogListPane() {
                 }
                 const key = dialogKey(item.account_id, item.peer_id);
                 const checked = Boolean(selectedTargets[key]);
+                const override = dialogOverrides[key];
+                const isCustomized = checked && hasDialogOverride(override);
 
                 return (
                   <div
@@ -459,6 +467,18 @@ export function DialogListPane() {
                           >
                             {CHAT_TYPE_LABELS[item.chat_type]}
                           </span>
+                          {isCustomized && (
+                            <span
+                              title={`已配置独立导出策略：${formatOverrideSummary(override)}`}
+                              className="tga-badge-pop shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium"
+                              style={{
+                                backgroundColor: "var(--bg-selected)",
+                                color: "var(--accent-text)",
+                              }}
+                            >
+                              独立策略
+                            </span>
+                          )}
                         </div>
                         <span
                           className="shrink-0 text-[11px] tabular-nums"

@@ -83,6 +83,13 @@ pub struct BundleMessage {
     pub attachments: Vec<BundleAttachment>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BundleDialogWindowOverride {
+    pub start_ts: Option<i64>,
+    pub end_ts: Option<i64>,
+    pub incremental: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct BundleDialogData {
     pub account: AccountSlot,
@@ -92,6 +99,7 @@ pub struct BundleDialogData {
     pub attachments: Vec<BundleAttachment>,
     pub watermark_before_msg_id: Option<i32>,
     pub watermark_after_msg_id: Option<i32>,
+    pub export_window: Option<BundleDialogWindowOverride>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -390,13 +398,14 @@ impl ExportBundleWriter {
         let first_message_at = sorted_messages.first().map(|m| m.timestamp);
         let last_message_at = sorted_messages.last().map(|m| m.timestamp);
 
+        let effective_window = build_dialog_export_window(&self.config, data.export_window)?;
         let markdown_file = if self.config.export_markdown {
             write_chat_markdown(
                 &layout.markdown_path,
                 &data.dialog,
                 &sorted_messages,
                 &data.speakers,
-                &self.config,
+                &effective_window,
             )?;
             Some("chat.md".to_string())
         } else {
@@ -431,7 +440,7 @@ impl ExportBundleWriter {
                 chat_type: data.dialog.chat_type,
                 folders: data.dialog.folders.clone(),
             },
-            export_window: build_export_window(&self.config)?,
+            export_window: effective_window,
             stats: BundleDialogStats {
                 message_count: sorted_messages.len() as u64,
                 media_total: data.attachments.len() as u64,
@@ -763,17 +772,24 @@ fn format_range_label(start_ts: Option<i64>, end_ts: Option<i64>, offset_minutes
 }
 
 fn build_export_window(config: &BundleConfig) -> AppResult<BundleExportWindow> {
+    build_dialog_export_window(config, None)
+}
+
+fn build_dialog_export_window(
+    config: &BundleConfig,
+    override_window: Option<BundleDialogWindowOverride>,
+) -> AppResult<BundleExportWindow> {
     validate_timezone_offset(config.timezone_offset_minutes)?;
+    let (start_ts, end_ts, incremental) = match override_window {
+        Some(win) => (win.start_ts, win.end_ts, win.incremental),
+        None => (config.start_ts, config.end_ts, config.incremental),
+    };
     Ok(BundleExportWindow {
-        start_ts: config.start_ts,
-        end_ts: config.end_ts,
-        start_iso: config
-            .start_ts
-            .map(|ts| format_timestamp_iso(ts, config.timezone_offset_minutes)),
-        end_iso: config
-            .end_ts
-            .map(|ts| format_timestamp_iso(ts, config.timezone_offset_minutes)),
-        incremental: config.incremental,
+        start_ts,
+        end_ts,
+        start_iso: start_ts.map(|ts| format_timestamp_iso(ts, config.timezone_offset_minutes)),
+        end_iso: end_ts.map(|ts| format_timestamp_iso(ts, config.timezone_offset_minutes)),
+        incremental,
         timezone_offset_minutes: config.timezone_offset_minutes,
         timezone_label: format_utc_offset(config.timezone_offset_minutes),
     })
@@ -784,11 +800,11 @@ fn write_chat_markdown(
     dialog: &DialogItem,
     messages: &[&BundleMessage],
     speakers: &BTreeMap<i64, SpeakerInfo>,
-    config: &BundleConfig,
+    export_window: &BundleExportWindow,
 ) -> AppResult<()> {
     let mut writer = BufWriter::with_capacity(64 * 1024, File::create(path)?);
-    let offset = config.timezone_offset_minutes;
-    let tz_label = format_utc_offset(offset);
+    let offset = export_window.timezone_offset_minutes;
+    let tz_label = &export_window.timezone_label;
 
     writeln!(writer, "# {}", sanitize_inline_text(&dialog.title))?;
     writeln!(writer)?;
@@ -801,7 +817,7 @@ fn write_chat_markdown(
     writeln!(
         writer,
         "- 时间范围: `{}`",
-        format_range_label(config.start_ts, config.end_ts, offset)
+        format_range_label(export_window.start_ts, export_window.end_ts, offset)
     )?;
     writeln!(writer, "- 消息总数: `{}`", messages.len())?;
     writeln!(writer)?;
@@ -1112,6 +1128,7 @@ mod tests {
             attachments: vec![],
             watermark_before_msg_id: None,
             watermark_after_msg_id: Some(2),
+            export_window: None,
         };
         writer.write_dialog_bundle(&layout, &data).unwrap();
         let summary_path = writer

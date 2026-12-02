@@ -344,6 +344,11 @@ pub(crate) async fn start_export_task_impl(
     sink: Arc<dyn crate::telegram::exporter::ExportProgressSink + Send + Sync>,
 ) -> AppResult<ExportRunSummary> {
     validate_ts_range(req.start_ts, req.end_ts)?;
+    for target in &req.targets {
+        if let Some(range) = target.overrides.as_ref().and_then(|o| o.date_range.as_ref()) {
+            validate_ts_range(range.start_ts, range.end_ts)?;
+        }
+    }
     let (_task_guard, cancel) = state.try_begin_task(ActiveTaskKind::Export)?;
 
     export_batch(
@@ -867,6 +872,7 @@ mod tests {
             targets: vec![ExportTarget {
                 account_id: "missing_acc".to_string(),
                 peer_id: 12345,
+                overrides: None,
             }],
             start_ts: Some(200),
             end_ts: Some(100), // 验证异步 Future 满足 Send 约束后因非法区间快速返回 InvalidInput
