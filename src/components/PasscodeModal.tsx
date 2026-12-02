@@ -1,7 +1,9 @@
-import { useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { parseUiError, unlock_client_passcode } from "../lib/tauri";
 import { useModalDialog } from "../lib/useModalDialog";
 import { useAppStore } from "../stores/appStore";
+import type { ClientWithAccounts } from "../types/ipc";
+import { Collapsible, ModalShell } from "./MotionPrimitives";
 
 export function PasscodeModal() {
   const passcodeClientId = useAppStore((s) => s.passcodeClientId);
@@ -9,13 +11,35 @@ export function PasscodeModal() {
   const openPasscodeModal = useAppStore((s) => s.openPasscodeModal);
   const applyUnlockedClient = useAppStore((s) => s.applyUnlockedClient);
 
-  const client = clients.find((c) => c.id === passcodeClientId) ?? null;
+  const activeClient = clients.find((c) => c.id === passcodeClientId) ?? null;
+  const lastClientRef = useRef<ClientWithAccounts | null>(null);
+  if (activeClient) {
+    lastClientRef.current = activeClient;
+  }
+  const displayClient = activeClient ?? lastClientRef.current;
 
   const [passcode, setPasscode] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [shakeCount, setShakeCount] = useState(0);
+  const lastErrorRef = useRef<string | null>(null);
+  if (errorMsg) {
+    lastErrorRef.current = errorMsg;
+  }
+  const displayedError = errorMsg ?? lastErrorRef.current;
 
   const dialogRef = useRef<HTMLDivElement>(null);
+  const isOpen = activeClient !== null;
+
+  useEffect(() => {
+    if (!activeClient) {
+      return;
+    }
+    setPasscode("");
+    setSubmitting(false);
+    setErrorMsg(null);
+    setShakeCount(0);
+  }, [activeClient?.id]);
 
   const handleClose = () => {
     if (submitting) {
@@ -26,58 +50,49 @@ export function PasscodeModal() {
     openPasscodeModal(null);
   };
 
-  useModalDialog(dialogRef, handleClose, !submitting);
+  useModalDialog(dialogRef, handleClose, !submitting, isOpen);
 
-  if (!client) {
+  if (!displayClient) {
     return null;
   }
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (!activeClient) {
+      return;
+    }
     setErrorMsg(null);
     setSubmitting(true);
     try {
-      const updated = await unlock_client_passcode(client.id, passcode);
+      const updated = await unlock_client_passcode(activeClient.id, passcode);
       setPasscode("");
       setSubmitting(false);
       applyUnlockedClient(updated);
     } catch (err) {
       const uiErr = parseUiError(err);
       setErrorMsg(uiErr.message);
+      setShakeCount((n) => n + 1);
       setSubmitting(false);
     }
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      style={{ backgroundColor: "rgba(0, 0, 0, 0.42)" }}
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) {
-          handleClose();
-        }
-      }}
+    <ModalShell
+      open={isOpen}
+      onBackdropClose={handleClose}
+      dialogRef={dialogRef}
+      ariaLabel="解锁本地密码"
+      maxWidthClass="max-w-sm"
     >
-      <div
-        ref={dialogRef}
-        role="dialog"
-        aria-modal="true"
-        aria-label="解锁本地密码"
-        className="w-full max-w-sm rounded-2xl border p-5 shadow-xl space-y-4"
-        style={{
-          backgroundColor: "var(--bg-elevated)",
-          borderColor: "var(--border-strong)",
-          color: "var(--text-primary)",
-        }}
-      >
-        <div>
-          <h3 className="text-sm font-semibold">解锁本地密码</h3>
-          <p className="text-xs mt-1" style={{ color: "var(--text-secondary)" }}>
-            客户端「{client.display_name}」已启用本地密码，密码仅保存在内存中用于本次会话解密。
-          </p>
-        </div>
+      <div>
+        <h3 className="text-sm font-semibold">解锁本地密码</h3>
+        <p className="text-xs mt-1" style={{ color: "var(--text-secondary)" }}>
+          客户端「{displayClient.display_name}」已启用本地密码，密码仅保存在内存中用于本次会话解密。
+        </p>
+      </div>
 
-        <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3">
+      <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3">
+        <div key={shakeCount} className={shakeCount > 0 ? "tga-shake" : ""}>
           <input
             type="password"
             value={passcode}
@@ -86,18 +101,20 @@ export function PasscodeModal() {
             autoFocus
             placeholder="请输入本地密码"
             aria-label="本地密码"
-            className="w-full rounded-lg border px-3 py-2 text-xs"
+            className="tga-field w-full rounded-lg border px-3 py-2 text-xs"
             style={{
               backgroundColor: "var(--bg-content)",
-              borderColor: "var(--border-hairline)",
+              borderColor: errorMsg ? "var(--danger)" : "var(--border-hairline)",
               color: "var(--text-primary)",
             }}
           />
+        </div>
 
-          {errorMsg && (
+        <Collapsible open={Boolean(errorMsg)}>
+          {displayedError && (
             <div
-              role="alert"
-              aria-live="assertive"
+              role={errorMsg ? "alert" : undefined}
+              aria-live={errorMsg ? "assertive" : undefined}
               className="rounded-lg border px-3 py-2 text-xs"
               style={{
                 borderColor: "var(--danger)",
@@ -105,34 +122,34 @@ export function PasscodeModal() {
                 backgroundColor: "var(--bg-content)",
               }}
             >
-              {errorMsg}
+              {displayedError}
             </div>
           )}
+        </Collapsible>
 
-          <div className="flex items-center justify-end gap-2 pt-1">
-            <button
-              type="button"
-              onClick={handleClose}
-              disabled={submitting}
-              className="tga-interactive rounded-lg border px-3 py-1.5 text-xs font-medium cursor-pointer"
-              style={{
-                backgroundColor: "var(--bg-content)",
-                borderColor: "var(--border-hairline)",
-                color: "var(--text-primary)",
-              }}
-            >
-              取消
-            </button>
-            <button
-              type="submit"
-              disabled={submitting}
-              className="tga-primary-btn rounded-lg px-3.5 py-1.5 text-xs font-semibold cursor-pointer disabled:opacity-50"
-            >
-              {submitting ? "解锁中..." : "解锁"}
-            </button>
-          </div>
-        </form>
-      </div>
-    </div>
+        <div className="flex items-center justify-end gap-2 pt-1">
+          <button
+            type="button"
+            onClick={handleClose}
+            disabled={submitting}
+            className="tga-interactive rounded-lg border px-3 py-1.5 text-xs font-medium cursor-pointer"
+            style={{
+              backgroundColor: "var(--bg-content)",
+              borderColor: "var(--border-hairline)",
+              color: "var(--text-primary)",
+            }}
+          >
+            取消
+          </button>
+          <button
+            type="submit"
+            disabled={submitting}
+            className="tga-primary-btn rounded-lg px-3.5 py-1.5 text-xs font-semibold cursor-pointer disabled:opacity-50"
+          >
+            {submitting ? "解锁中..." : "解锁"}
+          </button>
+        </div>
+      </form>
+    </ModalShell>
   );
 }

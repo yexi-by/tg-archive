@@ -1,9 +1,10 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { FolderOpen } from "lucide-react";
 import { MEDIA_POLICY_OPTIONS, formatStatusLabel } from "../lib/format";
 import { pickDirectory } from "../lib/tauri";
 import { useAppStore } from "../stores/appStore";
 import type { MediaPolicy } from "../types/ipc";
+import { Collapsible } from "./MotionPrimitives";
 
 export function ExportInspector() {
   const selectedTargets = useAppStore((s) => s.selectedTargets);
@@ -37,6 +38,16 @@ export function ExportInspector() {
     [selectedTargets],
   );
 
+  // 选中会话数变化时触发一次克制的徽章微弹反馈
+  const prevCountRef = useRef(selectedCount);
+  const [badgePopKey, setBadgePopKey] = useState(0);
+  useEffect(() => {
+    if (prevCountRef.current !== selectedCount) {
+      prevCountRef.current = selectedCount;
+      setBadgePopKey((k) => k + 1);
+    }
+  }, [selectedCount]);
+
   const handleBrowseDir = async () => {
     try {
       const dir = await pickDirectory(exportOutputDir);
@@ -58,6 +69,8 @@ export function ExportInspector() {
         )
       : 0;
 
+  const showProgressCard = Boolean(exporting || exportLiveStats || lastExportSummary);
+
   return (
     <aside
       className="w-[292px] xl:w-[332px] shrink-0 h-full min-h-0 flex flex-col"
@@ -72,10 +85,13 @@ export function ExportInspector() {
       >
         <span className="text-xs font-semibold tracking-wide">导出配置</span>
         <span
-          className="rounded-full px-2 py-0.5 text-[11px] font-medium tabular-nums"
+          key={badgePopKey}
+          className={`rounded-full px-2 py-0.5 text-[11px] font-medium tabular-nums transition-colors duration-200 ${
+            badgePopKey > 0 ? "tga-badge-pop" : ""
+          }`}
           style={{
-            backgroundColor: "var(--bg-selected)",
-            color: "var(--accent-text)",
+            backgroundColor: selectedCount > 0 ? "var(--bg-selected)" : "var(--bg-hover)",
+            color: selectedCount > 0 ? "var(--accent-text)" : "var(--text-secondary)",
           }}
         >
           已选 {selectedCount} 个会话
@@ -95,7 +111,7 @@ export function ExportInspector() {
             value={mediaPolicy}
             onChange={(e) => setMediaPolicy(e.target.value as MediaPolicy)}
             disabled={exporting}
-            className="w-full rounded-lg border px-2.5 py-1.5 text-xs"
+            className="tga-field w-full rounded-lg border px-2.5 py-1.5 text-xs"
             style={{
               backgroundColor: "var(--bg-content)",
               borderColor: "var(--border-hairline)",
@@ -131,7 +147,7 @@ export function ExportInspector() {
               );
             }}
             disabled={exporting}
-            className="w-full rounded-lg border px-2.5 py-1.5 text-xs tabular-nums"
+            className="tga-field w-full rounded-lg border px-2.5 py-1.5 text-xs tabular-nums"
             style={{
               backgroundColor: "var(--bg-content)",
               borderColor: "var(--border-hairline)",
@@ -192,119 +208,135 @@ export function ExportInspector() {
           </label>
         </div>
 
-        <div className="space-y-1.5">
-          <label
-            htmlFor="export-output-dir"
-            className="block text-xs font-medium"
-          >
-            导出目录
-          </label>
-          <div className="flex items-center gap-1.5">
-            <input
-              id="export-output-dir"
-              type="text"
-              value={exportOutputDir}
-              onChange={(e) => setExportOutputDir(e.target.value)}
-              disabled={exporting}
-              placeholder="输入或选择导出目录路径"
-              className="min-w-0 flex-1 rounded-lg border px-2.5 py-1.5 text-xs"
-              style={{
-                backgroundColor: "var(--bg-content)",
-                borderColor: "var(--border-hairline)",
-                color: "var(--text-primary)",
-              }}
-            />
-            <button
-              type="button"
-              onClick={() => void handleBrowseDir()}
-              disabled={exporting}
-              className="tga-interactive shrink-0 rounded-lg border px-2.5 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50"
-              style={{
-                backgroundColor: "var(--bg-elevated)",
-                borderColor: "var(--border-hairline)",
-                color: "var(--text-primary)",
-              }}
+        <div>
+          <div className="space-y-1.5">
+            <label
+              htmlFor="export-output-dir"
+              className="block text-xs font-medium"
             >
-              选择目录
-            </button>
-          </div>
-        </div>
-
-        {(exporting || exportLiveStats || lastExportSummary) && (
-          <div
-            className="rounded-xl border p-3 space-y-2 text-xs"
-            style={{
-              backgroundColor: "var(--bg-content)",
-              borderColor: "var(--border-hairline)",
-            }}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <span className="font-semibold">
-                {exporting
-                  ? "正在导出"
-                  : lastExportSummary
-                    ? formatStatusLabel(lastExportSummary.status)
-                    : "任务状态"}
-              </span>
-              <span
-                className="tabular-nums text-[11px]"
-                style={{ color: "var(--text-secondary)" }}
-              >
-                {progressPct}%
-              </span>
-            </div>
-
-            <div
-              className="h-1.5 w-full rounded-full overflow-hidden"
-              style={{ backgroundColor: "var(--bg-hover)" }}
-            >
-              <div
-                className="h-full transition-all duration-200"
+              导出目录
+            </label>
+            <div className="flex items-center gap-1.5">
+              <input
+                id="export-output-dir"
+                type="text"
+                value={exportOutputDir}
+                onChange={(e) => setExportOutputDir(e.target.value)}
+                disabled={exporting}
+                placeholder="输入或选择导出目录路径"
+                className="tga-field min-w-0 flex-1 rounded-lg border px-2.5 py-1.5 text-xs"
                 style={{
-                  width: `${progressPct}%`,
-                  backgroundColor: "var(--accent)",
+                  backgroundColor: "var(--bg-content)",
+                  borderColor: "var(--border-hairline)",
+                  color: "var(--text-primary)",
                 }}
               />
-            </div>
-
-            {exportLiveStats && (
-              <p
-                className="text-[11px] leading-snug break-all"
-                style={{ color: "var(--text-secondary)" }}
-              >
-                {exportLiveStats.statusText}
-              </p>
-            )}
-
-            <div
-              className="flex items-center justify-between text-[11px] tabular-nums"
-              style={{ color: "var(--text-secondary)" }}
-            >
-              <span>
-                消息 {lastExportSummary?.total_messages ?? exportLiveStats?.messages ?? 0}
-              </span>
-              <span>
-                媒体 {lastExportSummary?.total_media ?? exportLiveStats?.media ?? 0}
-              </span>
-            </div>
-
-            {lastExportSummary && !exporting && (
               <button
                 type="button"
-                onClick={() => void openPath(lastExportSummary.output_dir)}
-                className="tga-interactive w-full inline-flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium cursor-pointer"
+                onClick={() => void handleBrowseDir()}
+                disabled={exporting}
+                className="tga-interactive shrink-0 rounded-lg border px-2.5 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50"
                 style={{
-                  backgroundColor: "var(--bg-window)",
+                  backgroundColor: "var(--bg-elevated)",
                   borderColor: "var(--border-hairline)",
                   color: "var(--text-primary)",
                 }}
               >
-                <FolderOpen className="w-3.5 h-3.5" />
-                <span>打开输出目录</span>
+                选择目录
               </button>
-            )}
+            </div>
           </div>
-        )}
+
+          <Collapsible open={showProgressCard} innerClassName="pt-3">
+            <div
+              className="rounded-xl border p-3 space-y-2 text-xs"
+              style={{
+                backgroundColor: "var(--bg-content)",
+                borderColor: "var(--border-hairline)",
+              }}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  {exporting && (
+                    <span
+                      aria-hidden="true"
+                      className="w-1.5 h-1.5 rounded-full animate-pulse"
+                      style={{ backgroundColor: "var(--accent)" }}
+                    />
+                  )}
+                  <span className="font-semibold">
+                    {exporting
+                      ? "正在导出"
+                      : lastExportSummary
+                        ? formatStatusLabel(lastExportSummary.status)
+                        : "任务状态"}
+                  </span>
+                </div>
+                <span
+                  className="tabular-nums text-[11px]"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  {progressPct}%
+                </span>
+              </div>
+
+              <div
+                className="h-1.5 w-full rounded-full overflow-hidden"
+                style={{ backgroundColor: "var(--bg-hover)" }}
+              >
+                <div
+                  className={`relative h-full rounded-full overflow-hidden transition-all duration-300 ${
+                    exporting ? "tga-progress-shimmer" : ""
+                  }`}
+                  style={{
+                    width: `${progressPct}%`,
+                    backgroundColor: "var(--accent)",
+                    transitionTimingFunction: "var(--ease-out-expo)",
+                  }}
+                />
+              </div>
+
+              {exportLiveStats && (
+                <p
+                  className="text-[11px] leading-snug break-all"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  {exportLiveStats.statusText}
+                </p>
+              )}
+
+              <div
+                className="flex items-center justify-between text-[11px] tabular-nums"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                <span>
+                  消息 {lastExportSummary?.total_messages ?? exportLiveStats?.messages ?? 0}
+                </span>
+                <span>
+                  媒体 {lastExportSummary?.total_media ?? exportLiveStats?.media ?? 0}
+                </span>
+              </div>
+
+              <Collapsible open={Boolean(lastExportSummary && !exporting)}>
+                {lastExportSummary && (
+                  <button
+                    type="button"
+                    onClick={() => void openPath(lastExportSummary.output_dir)}
+                    className="tga-interactive w-full inline-flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium cursor-pointer"
+                    style={{
+                      backgroundColor: "var(--bg-window)",
+                      borderColor: "var(--border-hairline)",
+                      color: "var(--text-primary)",
+                    }}
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" />
+                    <span>打开输出目录</span>
+                  </button>
+                )}
+              </Collapsible>
+            </div>
+          </Collapsible>
+        </div>
       </div>
 
       <div

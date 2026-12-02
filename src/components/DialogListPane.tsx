@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { Search } from "lucide-react";
+import { Search, X } from "lucide-react";
 import {
   CHAT_TYPE_LABELS,
   CHAT_TYPE_ORDER,
@@ -9,6 +9,7 @@ import {
   formatTimestamp,
 } from "../lib/format";
 import { useAppStore } from "../stores/appStore";
+import { Collapsible } from "./MotionPrimitives";
 
 const SEARCH_DEBOUNCE_MS = 120;
 let savedDialogScrollTop = 0;
@@ -35,9 +36,48 @@ export function DialogListPane() {
   const clearSelection = useAppStore((s) => s.clearSelection);
 
   const parentRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const dateGroupRef = useRef<HTMLDivElement>(null);
+  const dateBtnRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const [datePill, setDatePill] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+    ready: boolean;
+  }>({ left: 0, top: 0, width: 0, height: 0, ready: false });
   const [localKeyword, setLocalKeyword] = useState(keyword);
   const isComposingRef = useRef(false);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const activeDateIdx = Math.max(
+    0,
+    DATE_PRESET_OPTIONS.findIndex((o) => o.value === datePreset),
+  );
+
+  useLayoutEffect(() => {
+    const updatePill = () => {
+      const btn = dateBtnRefs.current[activeDateIdx];
+      if (!btn || btn.offsetWidth <= 0) {
+        return;
+      }
+      setDatePill({
+        left: btn.offsetLeft,
+        top: btn.offsetTop,
+        width: btn.offsetWidth,
+        height: btn.offsetHeight,
+        ready: true,
+      });
+    };
+    updatePill();
+    const container = dateGroupRef.current;
+    if (!container || typeof ResizeObserver === "undefined") {
+      return;
+    }
+    const observer = new ResizeObserver(updatePill);
+    observer.observe(container);
+    return () => observer.disconnect();
+  }, [activeDateIdx]);
 
   useEffect(() => {
     setLocalKeyword(keyword);
@@ -114,6 +154,7 @@ export function DialogListPane() {
             style={{ color: "var(--text-secondary)" }}
           />
           <input
+            ref={searchInputRef}
             type="search"
             value={localKeyword}
             onCompositionStart={() => {
@@ -144,69 +185,115 @@ export function DialogListPane() {
             }}
             placeholder="搜索会话标题、@用户名或 ID"
             aria-label="搜索会话"
-            className="w-full rounded-lg border pl-8 pr-3 py-1.5 text-xs"
+            className="tga-field w-full rounded-lg border pl-8 pr-7 py-1.5 text-xs"
             style={{
               backgroundColor: "var(--bg-input)",
               borderColor: "var(--border-hairline)",
               color: "var(--text-primary)",
             }}
           />
+          <button
+            type="button"
+            aria-label="清空搜索"
+            tabIndex={localKeyword ? 0 : -1}
+            onClick={() => {
+              setLocalKeyword("");
+              scheduleKeywordCommit("", true);
+              searchInputRef.current?.focus();
+            }}
+            className="tga-interactive absolute right-1.5 top-1/2 -translate-y-1/2 rounded-md p-0.5 cursor-pointer"
+            style={{
+              color: "var(--text-secondary)",
+              opacity: localKeyword ? 1 : 0,
+              pointerEvents: localKeyword ? "auto" : "none",
+              transform: localKeyword ? "scale(1)" : "scale(0.85)",
+            }}
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1">
-          {DATE_PRESET_OPTIONS.map((opt) => {
-            const active = datePreset === opt.value;
-            return (
-              <button
-                key={opt.value}
-                type="button"
-                aria-pressed={active}
-                onClick={() => void setDatePreset(opt.value)}
-                className="tga-interactive rounded-md px-2 py-0.5 text-[11px] font-medium border cursor-pointer"
-                style={{
-                  backgroundColor: active ? "var(--bg-selected)" : "var(--bg-window)",
-                  borderColor: active ? "var(--accent)" : "var(--border-hairline)",
-                  color: active ? "var(--accent-text)" : "var(--text-primary)",
-                }}
-              >
-                {opt.label}
-              </button>
-            );
-          })}
-        </div>
-
-        {datePreset === "custom" && (
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            <label className="inline-flex items-center gap-1">
-              <span style={{ color: "var(--text-secondary)" }}>开始</span>
-              <input
-                type="date"
-                value={customStartDate}
-                onChange={(e) => void setCustomDateRange(e.target.value, customEndDate)}
-                className="rounded-md border px-2 py-0.5 text-xs"
-                style={{
-                  backgroundColor: "var(--bg-input)",
-                  borderColor: "var(--border-hairline)",
-                  color: "var(--text-primary)",
-                }}
-              />
-            </label>
-            <label className="inline-flex items-center gap-1">
-              <span style={{ color: "var(--text-secondary)" }}>结束</span>
-              <input
-                type="date"
-                value={customEndDate}
-                onChange={(e) => void setCustomDateRange(customStartDate, e.target.value)}
-                className="rounded-md border px-2 py-0.5 text-xs"
-                style={{
-                  backgroundColor: "var(--bg-input)",
-                  borderColor: "var(--border-hairline)",
-                  color: "var(--text-primary)",
-                }}
-              />
-            </label>
+        {/* 将日期预设与自定义日期区间放在同一块内，间距由 Collapsible 内部平滑展开/归零 */}
+        <div>
+          <div
+            ref={dateGroupRef}
+            className="relative inline-flex flex-wrap items-center gap-0.5 rounded-lg p-0.5 border max-w-full"
+            style={{
+              backgroundColor: "var(--bg-window)",
+              borderColor: "var(--border-hairline)",
+            }}
+          >
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute left-0 top-0 rounded-md"
+              style={{
+                backgroundColor: "var(--bg-segment-pill)",
+                boxShadow: "var(--shadow-segment-pill)",
+                transform: `translate(${datePill.left}px, ${datePill.top}px)`,
+                width: `${datePill.width}px`,
+                height: `${datePill.height}px`,
+                opacity: datePill.ready ? 1 : 0,
+                transition:
+                  "transform 230ms var(--ease-in-out-smooth), width 230ms var(--ease-in-out-smooth), height 230ms var(--ease-in-out-smooth), opacity 140ms ease",
+              }}
+            />
+            {DATE_PRESET_OPTIONS.map((opt, idx) => {
+              const active = datePreset === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  ref={(el) => {
+                    dateBtnRefs.current[idx] = el;
+                  }}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => void setDatePreset(opt.value)}
+                  className="tga-chip relative z-10 rounded-md px-2 py-0.5 text-[11px] font-medium cursor-pointer"
+                  style={{
+                    backgroundColor:
+                      active && !datePill.ready ? "var(--bg-selected)" : "transparent",
+                    color: active ? "var(--accent-text)" : "var(--text-secondary)",
+                  }}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
           </div>
-        )}
+
+          <Collapsible open={datePreset === "custom"} innerClassName="pt-2">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <label className="inline-flex items-center gap-1.5">
+                <span style={{ color: "var(--text-secondary)" }}>开始</span>
+                <input
+                  type="date"
+                  value={customStartDate}
+                  onChange={(e) => void setCustomDateRange(e.target.value, customEndDate)}
+                  className="tga-field rounded-md border px-2 py-0.5 text-xs"
+                  style={{
+                    backgroundColor: "var(--bg-input)",
+                    borderColor: "var(--border-hairline)",
+                    color: "var(--text-primary)",
+                  }}
+                />
+              </label>
+              <label className="inline-flex items-center gap-1.5">
+                <span style={{ color: "var(--text-secondary)" }}>结束</span>
+                <input
+                  type="date"
+                  value={customEndDate}
+                  onChange={(e) => void setCustomDateRange(customStartDate, e.target.value)}
+                  className="tga-field rounded-md border px-2 py-0.5 text-xs"
+                  style={{
+                    backgroundColor: "var(--bg-input)",
+                    borderColor: "var(--border-hairline)",
+                    color: "var(--text-primary)",
+                  }}
+                />
+              </label>
+            </div>
+          </Collapsible>
+        </div>
 
         <div className="flex flex-wrap items-center justify-between gap-1.5">
           <div className="flex flex-wrap items-center gap-1">
@@ -218,7 +305,7 @@ export function DialogListPane() {
                   type="button"
                   aria-pressed={active}
                   onClick={() => void toggleChatType(ct)}
-                  className="tga-interactive rounded-md px-1.5 py-0.5 text-[11px] border cursor-pointer"
+                  className="tga-chip rounded-md px-1.5 py-0.5 text-[11px] border cursor-pointer"
                   style={{
                     backgroundColor: active ? "var(--bg-selected)" : "transparent",
                     borderColor: active ? "var(--accent)" : "var(--border-hairline)",
@@ -235,7 +322,7 @@ export function DialogListPane() {
             aria-label="按文件夹筛选"
             value={selectedFolder ?? ""}
             onChange={(e) => void setSelectedFolder(e.target.value || null)}
-            className="rounded-md border px-2 py-0.5 text-[11px] max-w-[140px]"
+            className="tga-field rounded-md border px-2 py-0.5 text-[11px] max-w-[140px]"
             style={{
               backgroundColor: "var(--bg-input)",
               borderColor: "var(--border-hairline)",
@@ -287,113 +374,127 @@ export function DialogListPane() {
         </div>
       </div>
 
-      <div
-        ref={parentRef}
-        onScroll={(e) => {
-          savedDialogScrollTop = e.currentTarget.scrollTop;
-        }}
-        className="flex-1 min-h-0 overflow-y-auto relative"
-      >
-        {dialogs.length === 0 ? (
+      <div className="relative flex-1 min-h-0 flex flex-col">
+        {/* 检索进行中的顶部 2px 细流动条，无布局抖动 */}
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute top-0 inset-x-0 h-[2px] z-10 overflow-hidden transition-opacity duration-150"
+          style={{ opacity: querying ? 1 : 0 }}
+        >
           <div
-            className="h-full flex items-center justify-center p-6 text-xs text-center"
-            style={{ color: "var(--text-secondary)" }}
-          >
-            暂无匹配的本地缓存会话。请调整筛选条件，或在左侧客户端点击“同步”拉取活跃会话。
-          </div>
-        ) : (
-          <div
-            style={{
-              height: `${virtualizer.getTotalSize()}px`,
-              width: "100%",
-              position: "relative",
-            }}
-          >
-            {virtualItems.map((virtualRow) => {
-              const item = dialogs[virtualRow.index];
-              if (!item) {
-                return null;
-              }
-              const key = dialogKey(item.account_id, item.peer_id);
-              const checked = Boolean(selectedTargets[key]);
+            className="tga-query-bar h-full w-1/2 rounded-full"
+            style={{ backgroundColor: "var(--accent)" }}
+          />
+        </div>
 
-              return (
-                <div
-                  key={key}
-                  data-index={virtualRow.index}
-                  data-selected={checked ? "true" : "false"}
-                  onClick={() => toggleDialogSelection(item)}
-                  className="tga-row px-3 border-b flex items-center gap-2.5 cursor-pointer select-none"
-                  style={{
-                    position: "absolute",
-                    top: 0,
-                    left: 0,
-                    width: "100%",
-                    height: `${virtualRow.size}px`,
-                    transform: `translateY(${virtualRow.start}px)`,
-                    borderColor: "var(--border-hairline)",
-                    backgroundColor: checked ? "var(--bg-selected)" : "transparent",
-                  }}
-                >
-                  <input
-                    type="checkbox"
-                    checked={checked}
-                    aria-label={`选择会话 ${item.title}`}
-                    onClick={(e) => e.stopPropagation()}
-                    onChange={() => toggleDialogSelection(item)}
-                    className="w-3.5 h-3.5 shrink-0 accent-[#0a84ff] cursor-pointer"
-                  />
+        <div
+          ref={parentRef}
+          onScroll={(e) => {
+            savedDialogScrollTop = e.currentTarget.scrollTop;
+          }}
+          className="flex-1 min-h-0 overflow-y-auto relative"
+        >
+          {dialogs.length === 0 ? (
+            <div
+              className="tga-view-enter h-full flex items-center justify-center p-6 text-xs text-center"
+              style={{ color: "var(--text-secondary)" }}
+            >
+              暂无匹配的本地缓存会话。请调整筛选条件，或在左侧客户端点击“同步”拉取活跃会话。
+            </div>
+          ) : (
+            <div
+              style={{
+                height: `${virtualizer.getTotalSize()}px`,
+                width: "100%",
+                position: "relative",
+              }}
+            >
+              {virtualItems.map((virtualRow) => {
+                const item = dialogs[virtualRow.index];
+                if (!item) {
+                  return null;
+                }
+                const key = dialogKey(item.account_id, item.peer_id);
+                const checked = Boolean(selectedTargets[key]);
 
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <div className="flex items-center justify-between gap-2 min-w-0">
-                      <div className="flex items-center gap-1.5 min-w-0">
-                        <span className="text-xs font-semibold truncate">
-                          {item.title}
-                        </span>
+                return (
+                  <div
+                    key={key}
+                    data-index={virtualRow.index}
+                    data-selected={checked ? "true" : "false"}
+                    onClick={() => toggleDialogSelection(item)}
+                    className="tga-row px-3 border-b flex items-center gap-2.5 cursor-pointer select-none"
+                    style={{
+                      position: "absolute",
+                      top: 0,
+                      left: 0,
+                      width: "100%",
+                      height: `${virtualRow.size}px`,
+                      transform: `translateY(${virtualRow.start}px)`,
+                      borderColor: "var(--border-hairline)",
+                      backgroundColor: checked ? "var(--bg-selected)" : "transparent",
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      aria-label={`选择会话 ${item.title}`}
+                      onClick={(e) => e.stopPropagation()}
+                      onChange={() => toggleDialogSelection(item)}
+                      className="w-3.5 h-3.5 shrink-0 accent-[#0a84ff] cursor-pointer"
+                    />
+
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex items-center justify-between gap-2 min-w-0">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="text-xs font-semibold truncate">
+                            {item.title}
+                          </span>
+                          <span
+                            className="shrink-0 rounded px-1.5 py-0.5 text-[10px]"
+                            style={{
+                              backgroundColor: "var(--bg-window)",
+                              color: "var(--text-secondary)",
+                            }}
+                          >
+                            {CHAT_TYPE_LABELS[item.chat_type]}
+                          </span>
+                        </div>
                         <span
-                          className="shrink-0 rounded px-1.5 py-0.5 text-[10px]"
-                          style={{
-                            backgroundColor: "var(--bg-window)",
-                            color: "var(--text-secondary)",
-                          }}
+                          className="shrink-0 text-[11px] tabular-nums"
+                          style={{ color: "var(--text-secondary)" }}
                         >
-                          {CHAT_TYPE_LABELS[item.chat_type]}
+                          {formatTimestamp(item.last_message_at)}
                         </span>
                       </div>
-                      <span
-                        className="shrink-0 text-[11px] tabular-nums"
-                        style={{ color: "var(--text-secondary)" }}
-                      >
-                        {formatTimestamp(item.last_message_at)}
-                      </span>
-                    </div>
 
-                    <div className="flex items-center justify-between gap-2 min-w-0">
-                      <p
-                        className="text-[11px] truncate"
-                        style={{ color: "var(--text-secondary)" }}
-                      >
-                        {item.username ? `@${item.username} · ` : ""}
-                        {item.last_message_preview || "（无预览摘要）"}
-                      </p>
-                      {item.unread_count > 0 && (
-                        <span
-                          className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] leading-none font-medium tabular-nums"
-                          style={{
-                            backgroundColor: "var(--accent-solid)",
-                            color: "#ffffff",
-                          }}
+                      <div className="flex items-center justify-between gap-2 min-w-0">
+                        <p
+                          className="text-[11px] truncate"
+                          style={{ color: "var(--text-secondary)" }}
                         >
-                          {item.unread_count}
-                        </span>
-                      )}
+                          {item.username ? `@${item.username} · ` : ""}
+                          {item.last_message_preview || "（无预览摘要）"}
+                        </p>
+                        {item.unread_count > 0 && (
+                          <span
+                            className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] leading-none font-medium tabular-nums"
+                            style={{
+                              backgroundColor: "var(--accent-solid)",
+                              color: "#ffffff",
+                            }}
+                          >
+                            {item.unread_count}
+                          </span>
+                        )}
+                      </div>
                     </div>
                   </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
+                );
+              })}
+            </div>
+          )}
+        </div>
       </div>
     </section>
   );

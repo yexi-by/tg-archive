@@ -50,7 +50,7 @@ export function HistoryView() {
 
         {exportHistory.length === 0 ? (
           <div
-            className="rounded-2xl border p-8 text-center text-xs"
+            className="tga-view-enter rounded-2xl border p-8 text-center text-xs"
             style={{
               backgroundColor: "var(--bg-window)",
               borderColor: "var(--border-hairline)",
@@ -61,7 +61,7 @@ export function HistoryView() {
           </div>
         ) : (
           <div className="space-y-2.5">
-            {exportHistory.map((run) => {
+            {exportHistory.map((run, idx) => {
               const statusLabel = formatStatusLabel(run.status);
               const statusColor =
                 run.status === "completed"
@@ -73,10 +73,11 @@ export function HistoryView() {
               return (
                 <article
                   key={run.run_id}
-                  className="rounded-xl border p-3.5 space-y-2"
+                  className="tga-card tga-history-card tga-stagger-item rounded-xl border p-3.5 space-y-2"
                   style={{
                     backgroundColor: "var(--bg-window)",
                     borderColor: "var(--border-hairline)",
+                    animationDelay: `${Math.min(idx, 7) * 26}ms`,
                   }}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -145,8 +146,8 @@ export function HistoryView() {
                         color: "var(--danger)",
                       }}
                     >
-                      {run.errors.map((errMsg, idx) => (
-                        <div key={idx}>{errMsg}</div>
+                      {run.errors.map((errMsg, errIdx) => (
+                        <div key={errIdx}>{errMsg}</div>
                       ))}
                     </div>
                   )}
