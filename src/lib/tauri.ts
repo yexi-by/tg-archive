@@ -14,12 +14,16 @@ import type {
   UiErrorCode,
 } from "../types/ipc";
 
-function hasTauriRuntime(): boolean {
+export function isTauriRuntimeAvailable(): boolean {
   if (typeof window === "undefined") {
     return false;
   }
   const win = window as unknown as { __TAURI_INTERNALS__?: unknown };
   return isTauri() || Boolean(win.__TAURI_INTERNALS__);
+}
+
+function hasTauriRuntime(): boolean {
+  return isTauriRuntimeAvailable();
 }
 
 function ensureRuntimeAvailable(): void {

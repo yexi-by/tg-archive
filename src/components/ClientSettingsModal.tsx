@@ -1,5 +1,6 @@
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import { parseUiError } from "../lib/tauri";
+import { useModalDialog } from "../lib/useModalDialog";
 import { useAppStore } from "../stores/appStore";
 import type { ProxyMode } from "../types/ipc";
 
@@ -22,9 +23,22 @@ export function ClientSettingsModal() {
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  const dialogRef = useRef<HTMLDivElement>(null);
+
+  const handleClose = () => {
+    if (!saving) {
+      openSettingsModal(null);
+    }
+  };
+
+  useModalDialog(dialogRef, handleClose, !saving);
+
   if (!client) {
     return null;
   }
+
+  const hasRedactedCredentials =
+    proxyMode === "custom" && customUrl.includes("://***@");
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -61,8 +75,14 @@ export function ClientSettingsModal() {
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4"
       style={{ backgroundColor: "rgba(0, 0, 0, 0.42)" }}
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) {
+          handleClose();
+        }
+      }}
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-label="客户端设置"
@@ -94,6 +114,7 @@ export function ClientSettingsModal() {
             <input
               id="client-display-name"
               type="text"
+              autoFocus
               value={displayName}
               onChange={(e) => setDisplayName(e.target.value)}
               disabled={saving}
@@ -153,6 +174,14 @@ export function ClientSettingsModal() {
                   color: "var(--text-primary)",
                 }}
               />
+              {hasRedactedCredentials && (
+                <p
+                  className="text-[11px] leading-snug"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  已通过系统 DPAPI 加密保护代理凭据；保持当前值即可沿用原凭据，重新输入完整地址将覆盖更新。
+                </p>
+              )}
             </div>
           )}
 
@@ -164,7 +193,7 @@ export function ClientSettingsModal() {
               disabled={saving}
               className="accent-[#0a84ff]"
             />
-            <span>任务完成后自动重启原客户端</span>
+            <span>同步与导出时免确认关闭并自动重启该客户端</span>
           </label>
 
           {errorMsg && (
@@ -184,9 +213,9 @@ export function ClientSettingsModal() {
           <div className="flex items-center justify-end gap-2 pt-1">
             <button
               type="button"
-              onClick={() => openSettingsModal(null)}
+              onClick={handleClose}
               disabled={saving}
-              className="rounded-lg border px-3 py-1.5 text-xs font-medium cursor-pointer"
+              className="tga-interactive rounded-lg border px-3 py-1.5 text-xs font-medium cursor-pointer"
               style={{
                 backgroundColor: "var(--bg-content)",
                 borderColor: "var(--border-hairline)",
@@ -198,11 +227,7 @@ export function ClientSettingsModal() {
             <button
               type="submit"
               disabled={saving}
-              className="rounded-lg px-3.5 py-1.5 text-xs font-semibold cursor-pointer disabled:opacity-50"
-              style={{
-                backgroundColor: "var(--accent-solid)",
-                color: "#ffffff",
-              }}
+              className="tga-primary-btn rounded-lg px-3.5 py-1.5 text-xs font-semibold cursor-pointer disabled:opacity-50"
             >
               {saving ? "保存中..." : "保存"}
             </button>

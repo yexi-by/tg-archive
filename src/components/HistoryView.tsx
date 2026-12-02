@@ -1,17 +1,20 @@
 import { useEffect } from "react";
 import { FolderOpen, RefreshCw } from "lucide-react";
 import { formatDuration, formatStatusLabel, formatTimestamp } from "../lib/format";
-import { openPathInExplorer } from "../lib/tauri";
 import { useAppStore } from "../stores/appStore";
 
 export function HistoryView() {
   const exportHistory = useAppStore((s) => s.exportHistory);
   const historyLoading = useAppStore((s) => s.historyLoading);
+  const historyLoaded = useAppStore((s) => s.historyLoaded);
   const loadHistory = useAppStore((s) => s.loadHistory);
+  const openPath = useAppStore((s) => s.openPath);
 
   useEffect(() => {
-    void loadHistory();
-  }, [loadHistory]);
+    if (!historyLoaded && !historyLoading) {
+      void loadHistory();
+    }
+  }, [historyLoaded, historyLoading, loadHistory]);
 
   return (
     <section
@@ -33,7 +36,7 @@ export function HistoryView() {
             type="button"
             onClick={() => void loadHistory()}
             disabled={historyLoading}
-            className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50"
+            className="tga-interactive inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50"
             style={{
               backgroundColor: "var(--bg-elevated)",
               borderColor: "var(--border-hairline)",
@@ -93,7 +96,10 @@ export function HistoryView() {
                       </span>
                     </div>
 
-                    <div className="flex items-center gap-3 text-[11px] tabular-nums" style={{ color: "var(--text-secondary)" }}>
+                    <div
+                      className="flex items-center gap-3 text-[11px] tabular-nums"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
                       <span>{formatTimestamp(run.started_at)}</span>
                       <span>耗时 {formatDuration(run.started_at, run.finished_at)}</span>
                     </div>
@@ -111,8 +117,8 @@ export function HistoryView() {
 
                     <button
                       type="button"
-                      onClick={() => void openPathInExplorer(run.output_dir)}
-                      className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium cursor-pointer"
+                      onClick={() => void openPath(run.output_dir)}
+                      className="tga-interactive inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium cursor-pointer"
                       style={{
                         backgroundColor: "var(--bg-content)",
                         borderColor: "var(--border-hairline)",

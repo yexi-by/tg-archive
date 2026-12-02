@@ -1,4 +1,12 @@
-import { FolderPlus, KeyRound, Lock, RefreshCw, Settings, Unlock } from "lucide-react";
+import {
+  FolderPlus,
+  KeyRound,
+  Lock,
+  RefreshCw,
+  Settings,
+  Square,
+  Unlock,
+} from "lucide-react";
 import { PROXY_MODE_LABELS } from "../lib/format";
 import { pickDirectory } from "../lib/tauri";
 import { useAppStore } from "../stores/appStore";
@@ -7,6 +15,8 @@ export function Sidebar() {
   const clients = useAppStore((s) => s.clients);
   const scanning = useAppStore((s) => s.scanning);
   const syncing = useAppStore((s) => s.syncing);
+  const syncingClientId = useAppStore((s) => s.syncingClientId);
+  const cancellingSync = useAppStore((s) => s.cancellingSync);
   const exporting = useAppStore((s) => s.exporting);
   const syncStatusText = useAppStore((s) => s.syncStatusText);
   const selectedClientId = useAppStore((s) => s.selectedClientId);
@@ -18,14 +28,20 @@ export function Sidebar() {
   const scanClients = useAppStore((s) => s.scanClients);
   const addScanRootDir = useAppStore((s) => s.addScanRootDir);
   const syncClientDialogs = useAppStore((s) => s.syncClientDialogs);
+  const cancelSync = useAppStore((s) => s.cancelSync);
   const openSettingsModal = useAppStore((s) => s.openSettingsModal);
   const openPasscodeModal = useAppStore((s) => s.openPasscodeModal);
   const lockClient = useAppStore((s) => s.lockClient);
+  const reportError = useAppStore((s) => s.reportError);
 
   const handleAddRoot = async () => {
-    const dir = await pickDirectory();
-    if (dir) {
-      await addScanRootDir(dir);
+    try {
+      const dir = await pickDirectory();
+      if (dir) {
+        await addScanRootDir(dir);
+      }
+    } catch (err) {
+      reportError(err);
     }
   };
 
@@ -51,7 +67,7 @@ export function Sidebar() {
             onClick={() => void scanClients()}
             disabled={scanning || busy}
             title="重新扫描本地客户端"
-            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium border transition-colors disabled:opacity-50 cursor-pointer"
+            className="tga-interactive inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium border disabled:opacity-50 cursor-pointer"
             style={{
               backgroundColor: "var(--bg-elevated)",
               borderColor: "var(--border-hairline)",
@@ -66,7 +82,7 @@ export function Sidebar() {
             onClick={() => void handleAddRoot()}
             disabled={scanning || busy}
             title="添加自定义扫描目录"
-            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium border transition-colors disabled:opacity-50 cursor-pointer"
+            className="tga-interactive inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium border disabled:opacity-50 cursor-pointer"
             style={{
               backgroundColor: "var(--bg-elevated)",
               borderColor: "var(--border-hairline)",
@@ -81,7 +97,10 @@ export function Sidebar() {
 
       <div className="flex-1 min-h-0 overflow-y-auto p-2.5 space-y-2.5">
         {selectedAccountIds.length > 0 && (
-          <div className="flex items-center justify-between px-1.5 py-1 rounded-md text-xs" style={{ backgroundColor: "var(--bg-selected)" }}>
+          <div
+            className="flex items-center justify-between px-1.5 py-1 rounded-md text-xs"
+            style={{ backgroundColor: "var(--bg-selected)" }}
+          >
             <span style={{ color: "var(--accent-text)" }}>
               已按 {selectedAccountIds.length} 个账号筛选
             </span>
@@ -113,11 +132,7 @@ export function Sidebar() {
                 type="button"
                 onClick={() => void scanClients()}
                 disabled={scanning}
-                className="w-full rounded-lg px-2.5 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50"
-                style={{
-                  backgroundColor: "var(--accent-solid)",
-                  color: "#ffffff",
-                }}
+                className="tga-primary-btn w-full rounded-lg px-2.5 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50"
               >
                 扫描本地客户端
               </button>
@@ -125,7 +140,7 @@ export function Sidebar() {
                 type="button"
                 onClick={() => void handleAddRoot()}
                 disabled={scanning}
-                className="w-full rounded-lg px-2.5 py-1.5 text-xs font-medium border cursor-pointer disabled:opacity-50"
+                className="tga-interactive w-full rounded-lg px-2.5 py-1.5 text-xs font-medium border cursor-pointer disabled:opacity-50"
                 style={{
                   backgroundColor: "var(--bg-content)",
                   borderColor: "var(--border-hairline)",
@@ -139,6 +154,7 @@ export function Sidebar() {
         ) : (
           clients.map((client) => {
             const isSelected = selectedClientId === client.id;
+            const isThisSyncing = syncing && syncingClientId === client.id;
             const needsUnlock = client.passcode_locked && !client.passcode_unlocked;
             return (
               <div
@@ -149,9 +165,11 @@ export function Sidebar() {
                   borderColor: isSelected ? "var(--accent)" : "var(--border-hairline)",
                 }}
               >
-                <div
-                  className="flex items-start justify-between gap-1.5 cursor-pointer"
+                <button
+                  type="button"
+                  aria-pressed={isSelected}
                   onClick={() => setSelectedClientId(client.id)}
+                  className="w-full text-left flex items-start justify-between gap-1.5 cursor-pointer rounded-md"
                 >
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
@@ -180,23 +198,35 @@ export function Sidebar() {
                       {client.running_pid ? ` · PID ${client.running_pid}` : ""}
                     </div>
                   </div>
-                </div>
+                </button>
 
                 <div className="flex flex-wrap items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={() => void syncClientDialogs(client.id)}
-                    disabled={busy}
-                    className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium border cursor-pointer disabled:opacity-50"
-                    style={{
-                      backgroundColor: "var(--bg-content)",
-                      borderColor: "var(--border-hairline)",
-                      color: "var(--text-primary)",
-                    }}
-                  >
-                    <RefreshCw className={`w-3 h-3 ${syncing && isSelected ? "animate-spin" : ""}`} />
-                    <span>同步</span>
-                  </button>
+                  {isThisSyncing ? (
+                    <button
+                      type="button"
+                      onClick={() => void cancelSync()}
+                      disabled={cancellingSync}
+                      className="tga-danger-btn inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium cursor-pointer disabled:opacity-60"
+                    >
+                      <Square className="w-2.5 h-2.5 fill-current" />
+                      <span>{cancellingSync ? "取消中" : "取消同步"}</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => void syncClientDialogs(client.id)}
+                      disabled={busy}
+                      className="tga-interactive inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium border cursor-pointer disabled:opacity-50"
+                      style={{
+                        backgroundColor: "var(--bg-content)",
+                        borderColor: "var(--border-hairline)",
+                        color: "var(--text-primary)",
+                      }}
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      <span>同步</span>
+                    </button>
+                  )}
 
                   {needsUnlock ? (
                     <button
@@ -204,7 +234,8 @@ export function Sidebar() {
                       aria-label="解锁"
                       title="输入本地密码解锁"
                       onClick={() => openPasscodeModal(client.id)}
-                      className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium cursor-pointer"
+                      disabled={busy}
+                      className="tga-interactive inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium cursor-pointer disabled:opacity-50"
                       style={{
                         backgroundColor: "var(--bg-selected)",
                         color: "var(--accent-text)",
@@ -219,7 +250,8 @@ export function Sidebar() {
                       aria-label="锁定"
                       title="清除内存密码并重新锁定"
                       onClick={() => void lockClient(client.id)}
-                      className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium border cursor-pointer"
+                      disabled={busy}
+                      className="tga-interactive inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium border cursor-pointer disabled:opacity-50"
                       style={{
                         backgroundColor: "var(--bg-content)",
                         borderColor: "var(--border-hairline)",
@@ -236,7 +268,8 @@ export function Sidebar() {
                     aria-label="设置"
                     title="客户端设置"
                     onClick={() => openSettingsModal(client.id)}
-                    className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium border cursor-pointer"
+                    disabled={busy}
+                    className="tga-interactive inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium border cursor-pointer disabled:opacity-50"
                     style={{
                       backgroundColor: "var(--bg-content)",
                       borderColor: "var(--border-hairline)",
@@ -277,8 +310,9 @@ export function Sidebar() {
                         <button
                           key={acc.id}
                           type="button"
+                          aria-pressed={active}
                           onClick={() => void toggleAccountFilter(acc.id)}
-                          className="w-full text-left rounded-lg px-2 py-1 text-xs transition-colors flex items-center justify-between gap-1.5 cursor-pointer"
+                          className="tga-interactive w-full text-left rounded-lg px-2 py-1 text-xs flex items-center justify-between gap-1.5 cursor-pointer"
                           style={{
                             backgroundColor: active ? "var(--bg-selected)" : "transparent",
                             color: active ? "var(--accent-text)" : "var(--text-primary)",
@@ -304,14 +338,25 @@ export function Sidebar() {
 
       {syncStatusText && (
         <div
-          className="shrink-0 px-3 py-2 border-t text-[11px] truncate"
+          className="shrink-0 px-3 py-2 border-t flex items-center justify-between gap-2 text-[11px]"
           style={{
             borderColor: "var(--border-hairline)",
             color: "var(--text-secondary)",
           }}
           title={syncStatusText}
         >
-          {syncStatusText}
+          <span className="truncate">{syncStatusText}</span>
+          {syncing && (
+            <button
+              type="button"
+              onClick={() => void cancelSync()}
+              disabled={cancellingSync}
+              className="shrink-0 font-medium underline cursor-pointer disabled:opacity-50"
+              style={{ color: "var(--danger)" }}
+            >
+              取消
+            </button>
+          )}
         </div>
       )}
     </aside>

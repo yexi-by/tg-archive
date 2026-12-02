@@ -1,7 +1,7 @@
 import { useMemo } from "react";
 import { FolderOpen } from "lucide-react";
 import { MEDIA_POLICY_OPTIONS, formatStatusLabel } from "../lib/format";
-import { openPathInExplorer, pickDirectory } from "../lib/tauri";
+import { pickDirectory } from "../lib/tauri";
 import { useAppStore } from "../stores/appStore";
 import type { MediaPolicy } from "../types/ipc";
 
@@ -14,6 +14,7 @@ export function ExportInspector() {
   const exportMarkdown = useAppStore((s) => s.exportMarkdown);
   const exportJsonl = useAppStore((s) => s.exportJsonl);
   const forceCloseRunning = useAppStore((s) => s.forceCloseRunning);
+  const syncing = useAppStore((s) => s.syncing);
   const exporting = useAppStore((s) => s.exporting);
   const cancelling = useAppStore((s) => s.cancelling);
   const exportLiveStats = useAppStore((s) => s.exportLiveStats);
@@ -28,6 +29,8 @@ export function ExportInspector() {
   const setForceCloseRunning = useAppStore((s) => s.setForceCloseRunning);
   const startExport = useAppStore((s) => s.startExport);
   const cancelExport = useAppStore((s) => s.cancelExport);
+  const openPath = useAppStore((s) => s.openPath);
+  const reportError = useAppStore((s) => s.reportError);
 
   const selectedCount = useMemo(
     () => Object.keys(selectedTargets).length,
@@ -35,9 +38,13 @@ export function ExportInspector() {
   );
 
   const handleBrowseDir = async () => {
-    const dir = await pickDirectory(exportOutputDir);
-    if (dir) {
-      setExportOutputDir(dir);
+    try {
+      const dir = await pickDirectory(exportOutputDir);
+      if (dir) {
+        setExportOutputDir(dir);
+      }
+    } catch (err) {
+      reportError(err);
     }
   };
 
@@ -170,7 +177,10 @@ export function ExportInspector() {
             />
             <span>增量导出（跳过已归档消息）</span>
           </label>
-          <label className="flex items-center gap-2 cursor-pointer">
+          <label
+            className="flex items-center gap-2 cursor-pointer"
+            title="开启后无需二次确认即可优雅关闭占用同一 tdata 的客户端，并在任务结束或取消后按原参数自动重启"
+          >
             <input
               type="checkbox"
               checked={forceCloseRunning}
@@ -178,7 +188,7 @@ export function ExportInspector() {
               disabled={exporting}
               className="accent-[#0a84ff]"
             />
-            <span>自动关闭并重启运行中的客户端</span>
+            <span>免确认关闭并自动恢复运行中的客户端</span>
           </label>
         </div>
 
@@ -208,7 +218,7 @@ export function ExportInspector() {
               type="button"
               onClick={() => void handleBrowseDir()}
               disabled={exporting}
-              className="shrink-0 rounded-lg border px-2.5 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50"
+              className="tga-interactive shrink-0 rounded-lg border px-2.5 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50"
               style={{
                 backgroundColor: "var(--bg-elevated)",
                 borderColor: "var(--border-hairline)",
@@ -281,8 +291,8 @@ export function ExportInspector() {
             {lastExportSummary && !exporting && (
               <button
                 type="button"
-                onClick={() => void openPathInExplorer(lastExportSummary.output_dir)}
-                className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium cursor-pointer"
+                onClick={() => void openPath(lastExportSummary.output_dir)}
+                className="tga-interactive w-full inline-flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium cursor-pointer"
                 style={{
                   backgroundColor: "var(--bg-window)",
                   borderColor: "var(--border-hairline)",
@@ -306,11 +316,7 @@ export function ExportInspector() {
             type="button"
             onClick={() => void cancelExport()}
             disabled={cancelling}
-            className="w-full rounded-lg px-3 py-2 text-xs font-semibold transition-opacity cursor-pointer disabled:opacity-60"
-            style={{
-              backgroundColor: "var(--danger-solid)",
-              color: "#ffffff",
-            }}
+            className="tga-danger-btn w-full rounded-lg px-3 py-2 text-xs font-semibold cursor-pointer disabled:opacity-60"
           >
             取消导出
           </button>
@@ -319,15 +325,12 @@ export function ExportInspector() {
             type="button"
             onClick={() => void startExport()}
             disabled={
+              syncing ||
               selectedCount === 0 ||
               !exportOutputDir.trim() ||
               (!exportMarkdown && !exportJsonl)
             }
-            className="w-full rounded-lg px-3 py-2 text-xs font-semibold transition-opacity cursor-pointer disabled:opacity-45"
-            style={{
-              backgroundColor: "var(--accent-solid)",
-              color: "#ffffff",
-            }}
+            className="tga-primary-btn w-full rounded-lg px-3 py-2 text-xs font-semibold cursor-pointer disabled:opacity-45"
           >
             开始导出
           </button>

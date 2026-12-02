@@ -1,5 +1,6 @@
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import { parseUiError, unlock_client_passcode } from "../lib/tauri";
+import { useModalDialog } from "../lib/useModalDialog";
 import { useAppStore } from "../stores/appStore";
 
 export function PasscodeModal() {
@@ -14,15 +15,22 @@ export function PasscodeModal() {
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  if (!client) {
-    return null;
-  }
+  const dialogRef = useRef<HTMLDivElement>(null);
 
   const handleClose = () => {
+    if (submitting) {
+      return;
+    }
     setPasscode("");
     setErrorMsg(null);
     openPasscodeModal(null);
   };
+
+  useModalDialog(dialogRef, handleClose, !submitting);
+
+  if (!client) {
+    return null;
+  }
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -44,8 +52,14 @@ export function PasscodeModal() {
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4"
       style={{ backgroundColor: "rgba(0, 0, 0, 0.42)" }}
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) {
+          handleClose();
+        }
+      }}
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-label="解锁本地密码"
@@ -100,7 +114,7 @@ export function PasscodeModal() {
               type="button"
               onClick={handleClose}
               disabled={submitting}
-              className="rounded-lg border px-3 py-1.5 text-xs font-medium cursor-pointer"
+              className="tga-interactive rounded-lg border px-3 py-1.5 text-xs font-medium cursor-pointer"
               style={{
                 backgroundColor: "var(--bg-content)",
                 borderColor: "var(--border-hairline)",
@@ -112,11 +126,7 @@ export function PasscodeModal() {
             <button
               type="submit"
               disabled={submitting}
-              className="rounded-lg px-3.5 py-1.5 text-xs font-semibold cursor-pointer disabled:opacity-50"
-              style={{
-                backgroundColor: "var(--accent-solid)",
-                color: "#ffffff",
-              }}
+              className="tga-primary-btn rounded-lg px-3.5 py-1.5 text-xs font-semibold cursor-pointer disabled:opacity-50"
             >
               {submitting ? "解锁中..." : "解锁"}
             </button>

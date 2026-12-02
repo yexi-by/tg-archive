@@ -1,11 +1,12 @@
-import { useEffect } from "react";
-import { AlertTriangle, X } from "lucide-react";
+import { useEffect, type KeyboardEvent } from "react";
+import { AlertTriangle, Info, X } from "lucide-react";
 import { ClientSettingsModal } from "./components/ClientSettingsModal";
 import { DialogListPane } from "./components/DialogListPane";
 import { ExportInspector } from "./components/ExportInspector";
 import { HistoryView } from "./components/HistoryView";
 import { PasscodeModal } from "./components/PasscodeModal";
 import { Sidebar } from "./components/Sidebar";
+import { isTauriRuntimeAvailable } from "./lib/tauri";
 import { useAppStore } from "./stores/appStore";
 import type { ThemeMode } from "./types/ipc";
 
@@ -29,6 +30,8 @@ export default function App() {
   const retryPendingAction = useAppStore((s) => s.retryPendingAction);
   const initialize = useAppStore((s) => s.initialize);
 
+  const isPreviewMode = !isTauriRuntimeAvailable();
+
   useEffect(() => {
     void initialize();
   }, [initialize]);
@@ -41,6 +44,20 @@ export default function App() {
       root.dataset.theme = themeMode;
     }
   }, [themeMode]);
+
+  const handleThemeKeyDown = (event: KeyboardEvent<HTMLButtonElement>, idx: number) => {
+    if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") {
+      return;
+    }
+    event.preventDefault();
+    const delta = event.key === "ArrowRight" ? 1 : -1;
+    const nextIdx = (idx + delta + THEME_OPTIONS.length) % THEME_OPTIONS.length;
+    const nextOpt = THEME_OPTIONS[nextIdx];
+    setThemeMode(nextOpt.value);
+    const parent = event.currentTarget.parentElement;
+    const buttons = parent?.querySelectorAll<HTMLButtonElement>('[role="radio"]');
+    buttons?.[nextIdx]?.focus();
+  };
 
   return (
     <div
@@ -69,8 +86,9 @@ export default function App() {
           >
             <button
               type="button"
+              aria-current={activeView === "workspace" ? "page" : undefined}
               onClick={() => setActiveView("workspace")}
-              className="rounded-md px-3 py-1 text-xs font-medium transition-colors cursor-pointer"
+              className="tga-interactive rounded-md px-3 py-1 text-xs font-medium cursor-pointer"
               style={{
                 backgroundColor:
                   activeView === "workspace" ? "var(--bg-selected)" : "transparent",
@@ -84,8 +102,9 @@ export default function App() {
             </button>
             <button
               type="button"
+              aria-current={activeView === "history" ? "page" : undefined}
               onClick={() => setActiveView("history")}
-              className="rounded-md px-3 py-1 text-xs font-medium transition-colors cursor-pointer"
+              className="tga-interactive rounded-md px-3 py-1 text-xs font-medium cursor-pointer"
               style={{
                 backgroundColor:
                   activeView === "history" ? "var(--bg-selected)" : "transparent",
@@ -109,7 +128,7 @@ export default function App() {
             borderColor: "var(--border-hairline)",
           }}
         >
-          {THEME_OPTIONS.map((opt) => {
+          {THEME_OPTIONS.map((opt, idx) => {
             const active = themeMode === opt.value;
             return (
               <button
@@ -117,8 +136,10 @@ export default function App() {
                 type="button"
                 role="radio"
                 aria-checked={active}
+                tabIndex={active ? 0 : -1}
                 onClick={() => setThemeMode(opt.value)}
-                className="rounded-md px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer"
+                onKeyDown={(e) => handleThemeKeyDown(e, idx)}
+                className="tga-interactive rounded-md px-2.5 py-1 text-xs font-medium cursor-pointer"
                 style={{
                   backgroundColor: active ? "var(--bg-selected)" : "transparent",
                   color: active ? "var(--accent-text)" : "var(--text-secondary)",
@@ -130,6 +151,23 @@ export default function App() {
           })}
         </div>
       </header>
+
+      {isPreviewMode && (
+        <div
+          role="status"
+          className="shrink-0 border-b px-4 py-1.5 flex items-center gap-2 text-xs"
+          style={{
+            backgroundColor: "var(--bg-elevated)",
+            borderColor: "var(--border-hairline)",
+            color: "var(--text-secondary)",
+          }}
+        >
+          <Info className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--accent)" }} />
+          <span className="truncate">
+            当前处于浏览器预览模式，本地客户端扫描与桌面导出功能需在桌面应用中运行。
+          </span>
+        </div>
+      )}
 
       {bannerError && (
         <div
@@ -166,11 +204,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => void retryPendingAction()}
-                  className="rounded-md px-2.5 py-1 text-xs font-semibold cursor-pointer"
-                  style={{
-                    backgroundColor: "var(--accent-solid)",
-                    color: "#ffffff",
-                  }}
+                  className="tga-primary-btn rounded-md px-2.5 py-1 text-xs font-semibold cursor-pointer"
                 >
                   关闭客户端并继续
                 </button>
@@ -179,7 +213,7 @@ export default function App() {
               type="button"
               onClick={clearBannerError}
               aria-label="关闭提示"
-              className="rounded-md p-1 cursor-pointer"
+              className="tga-interactive rounded-md p-1 cursor-pointer"
               style={{ color: "var(--text-secondary)" }}
             >
               <X className="w-3.5 h-3.5" />

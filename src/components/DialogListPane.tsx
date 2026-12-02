@@ -1,4 +1,4 @@
-import { useMemo, useRef } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { Search } from "lucide-react";
 import {
@@ -9,6 +9,9 @@ import {
   formatTimestamp,
 } from "../lib/format";
 import { useAppStore } from "../stores/appStore";
+
+const SEARCH_DEBOUNCE_MS = 120;
+let savedDialogScrollTop = 0;
 
 export function DialogListPane() {
   const dialogs = useAppStore((s) => s.dialogs);
@@ -32,23 +35,51 @@ export function DialogListPane() {
   const clearSelection = useAppStore((s) => s.clearSelection);
 
   const parentRef = useRef<HTMLDivElement>(null);
+  const [localKeyword, setLocalKeyword] = useState(keyword);
+  const isComposingRef = useRef(false);
+  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    setLocalKeyword(keyword);
+  }, [keyword]);
+
+  useEffect(() => {
+    return () => {
+      if (debounceTimerRef.current !== null) {
+        clearTimeout(debounceTimerRef.current);
+      }
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    if (parentRef.current && savedDialogScrollTop > 0) {
+      parentRef.current.scrollTop = savedDialogScrollTop;
+    }
+  }, []);
+
+  const scheduleKeywordCommit = (nextVal: string, immediate = false) => {
+    if (debounceTimerRef.current !== null) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    if (immediate) {
+      void setKeyword(nextVal);
+      return;
+    }
+    debounceTimerRef.current = setTimeout(() => {
+      debounceTimerRef.current = null;
+      void setKeyword(nextVal);
+    }, SEARCH_DEBOUNCE_MS);
+  };
 
   const availableFolders = useMemo(() => {
     const set = new Set<string>(knownFolders);
-    for (const d of dialogs) {
-      for (const f of d.folders) {
-        const trimmed = f.trim();
-        if (trimmed) {
-          set.add(trimmed);
-        }
-      }
-    }
     const activeFolder = selectedFolder?.trim();
     if (activeFolder) {
       set.add(activeFolder);
     }
     return Array.from(set).sort((a, b) => a.localeCompare(b, "zh-CN"));
-  }, [knownFolders, dialogs, selectedFolder]);
+  }, [knownFolders, selectedFolder]);
 
   const selectedCount = useMemo(
     () => Object.keys(selectedTargets).length,
@@ -84,11 +115,36 @@ export function DialogListPane() {
           />
           <input
             type="search"
-            value={keyword}
-            onChange={(e) => void setKeyword(e.target.value)}
+            value={localKeyword}
+            onCompositionStart={() => {
+              isComposingRef.current = true;
+            }}
+            onCompositionEnd={(e) => {
+              isComposingRef.current = false;
+              const val = e.currentTarget.value;
+              setLocalKeyword(val);
+              scheduleKeywordCommit(val, false);
+            }}
+            onChange={(e) => {
+              const val = e.target.value;
+              setLocalKeyword(val);
+              if (!isComposingRef.current) {
+                scheduleKeywordCommit(val, val === "");
+              }
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                scheduleKeywordCommit(localKeyword, true);
+              }
+            }}
+            onBlur={() => {
+              if (localKeyword !== keyword) {
+                scheduleKeywordCommit(localKeyword, true);
+              }
+            }}
             placeholder="搜索会话标题、@用户名或 ID"
             aria-label="搜索会话"
-            className="w-full rounded-lg border pl-8 pr-3 py-1.5 text-xs outline-none"
+            className="w-full rounded-lg border pl-8 pr-3 py-1.5 text-xs"
             style={{
               backgroundColor: "var(--bg-input)",
               borderColor: "var(--border-hairline)",
@@ -104,8 +160,9 @@ export function DialogListPane() {
               <button
                 key={opt.value}
                 type="button"
+                aria-pressed={active}
                 onClick={() => void setDatePreset(opt.value)}
-                className="rounded-md px-2 py-0.5 text-[11px] font-medium border transition-colors cursor-pointer"
+                className="tga-interactive rounded-md px-2 py-0.5 text-[11px] font-medium border cursor-pointer"
                 style={{
                   backgroundColor: active ? "var(--bg-selected)" : "var(--bg-window)",
                   borderColor: active ? "var(--accent)" : "var(--border-hairline)",
@@ -159,8 +216,9 @@ export function DialogListPane() {
                 <button
                   key={ct}
                   type="button"
+                  aria-pressed={active}
                   onClick={() => void toggleChatType(ct)}
-                  className="rounded-md px-1.5 py-0.5 text-[11px] border transition-colors cursor-pointer"
+                  className="tga-interactive rounded-md px-1.5 py-0.5 text-[11px] border cursor-pointer"
                   style={{
                     backgroundColor: active ? "var(--bg-selected)" : "transparent",
                     borderColor: active ? "var(--accent)" : "var(--border-hairline)",
@@ -203,7 +261,7 @@ export function DialogListPane() {
               type="button"
               onClick={selectAllFiltered}
               disabled={dialogs.length === 0}
-              className="rounded-md px-2 py-0.5 text-[11px] font-medium border cursor-pointer disabled:opacity-50"
+              className="tga-interactive rounded-md px-2 py-0.5 text-[11px] font-medium border cursor-pointer disabled:opacity-50"
               style={{
                 backgroundColor: "var(--bg-window)",
                 borderColor: "var(--border-hairline)",
@@ -216,7 +274,7 @@ export function DialogListPane() {
               type="button"
               onClick={clearSelection}
               disabled={selectedCount === 0}
-              className="rounded-md px-2 py-0.5 text-[11px] font-medium border cursor-pointer disabled:opacity-50"
+              className="tga-interactive rounded-md px-2 py-0.5 text-[11px] font-medium border cursor-pointer disabled:opacity-50"
               style={{
                 backgroundColor: "var(--bg-window)",
                 borderColor: "var(--border-hairline)",
@@ -229,7 +287,13 @@ export function DialogListPane() {
         </div>
       </div>
 
-      <div ref={parentRef} className="flex-1 min-h-0 overflow-y-auto relative">
+      <div
+        ref={parentRef}
+        onScroll={(e) => {
+          savedDialogScrollTop = e.currentTarget.scrollTop;
+        }}
+        className="flex-1 min-h-0 overflow-y-auto relative"
+      >
         {dialogs.length === 0 ? (
           <div
             className="h-full flex items-center justify-center p-6 text-xs text-center"
@@ -257,8 +321,9 @@ export function DialogListPane() {
                 <div
                   key={key}
                   data-index={virtualRow.index}
+                  data-selected={checked ? "true" : "false"}
                   onClick={() => toggleDialogSelection(item)}
-                  className="px-3 border-b flex items-center gap-2.5 cursor-pointer select-none transition-colors"
+                  className="tga-row px-3 border-b flex items-center gap-2.5 cursor-pointer select-none"
                   style={{
                     position: "absolute",
                     top: 0,
@@ -313,7 +378,7 @@ export function DialogListPane() {
                       </p>
                       {item.unread_count > 0 && (
                         <span
-                          className="shrink-0 rounded-full px-1.5 py-0.2 text-[10px] font-medium tabular-nums"
+                          className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] leading-none font-medium tabular-nums"
                           style={{
                             backgroundColor: "var(--accent-solid)",
                             color: "#ffffff",

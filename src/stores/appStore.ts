@@ -1,10 +1,16 @@
 import { create } from "zustand";
 import { dialogKey, resolveDatePresetRange } from "../lib/format";
 import {
+  loadUiPreferences,
+  saveUiPreferences,
+  type UiPreferences,
+} from "../lib/preferences";
+import {
   addScanRoot,
   cancelActiveTask,
   getExportHistory,
   lockClientPasscode,
+  openPathInExplorer,
   parseUiError,
   queryCachedDialogs,
   scanLocalClients,
@@ -64,6 +70,8 @@ interface AppStoreState {
   selectedTargets: Record<string, ExportTarget>;
 
   syncing: boolean;
+  syncingClientId: string | null;
+  cancellingSync: boolean;
   syncStatusText: string | null;
   syncProgress: SyncProgressEvent | null;
 
@@ -82,11 +90,13 @@ interface AppStoreState {
 
   exportHistory: ExportRunSummary[];
   historyLoading: boolean;
+  historyLoaded: boolean;
 
   settingsClientId: string | null;
   passcodeClientId: string | null;
   bannerError: UiError | null;
   pendingRetryAction: (() => Promise<void>) | null;
+  pendingRetryClientId: string | null;
 
   setActiveView: (view: ActiveView) => void;
   setThemeMode: (mode: ThemeMode) => void;
@@ -115,6 +125,8 @@ interface AppStoreState {
   openSettingsModal: (clientId: string | null) => void;
   openPasscodeModal: (clientId: string | null) => void;
   clearBannerError: () => void;
+  reportError: (err: unknown) => void;
+  openPath: (targetPath: string) => Promise<void>;
   retryPendingAction: () => Promise<void>;
 
   initialize: () => Promise<void>;
@@ -130,12 +142,15 @@ interface AppStoreState {
   lockClient: (clientId: string) => Promise<void>;
   refreshDialogs: () => Promise<void>;
   syncClientDialogs: (clientId: string, forceCloseOverride?: boolean) => Promise<void>;
+  cancelSync: () => Promise<void>;
   startExport: (forceCloseOverride?: boolean) => Promise<void>;
   cancelExport: () => Promise<void>;
   loadHistory: () => Promise<void>;
 }
 
 let latestQuerySeq = 0;
+let latestScanSeq = 0;
+let latestHistorySeq = 0;
 
 function sanitizeMaxFileSizeMb(val: number): number {
   if (!Number.isFinite(val) || val <= 0) {
@@ -178,9 +193,67 @@ function mergeSortedFolders(existing: string[], dialogs: DialogItem[]): string[]
   return Array.from(set).sort((a, b) => a.localeCompare(b, "zh-CN"));
 }
 
+function pruneAccountReferences(
+  clients: ClientWithAccounts[],
+  selectedAccountIds: string[],
+  selectedTargets: Record<string, ExportTarget>,
+): {
+  selectedAccountIds: string[];
+  selectedTargets: Record<string, ExportTarget>;
+} {
+  const validAccounts = new Set<string>();
+  for (const client of clients) {
+    for (const acc of client.accounts) {
+      validAccounts.add(acc.id);
+    }
+  }
+
+  // Only prune if we actually have discovered accounts or clients are completely gone;
+  // locked clients may temporarily have an empty accounts list until unlocked.
+  const hasLockedClients = clients.some((c) => c.passcode_locked && !c.passcode_unlocked);
+  if (hasLockedClients && validAccounts.size === 0) {
+    return { selectedAccountIds, selectedTargets };
+  }
+
+  const nextAccountIds = selectedAccountIds.filter((id) => validAccounts.has(id));
+  let targetsChanged = false;
+  const nextTargets: Record<string, ExportTarget> = {};
+  for (const [key, target] of Object.entries(selectedTargets)) {
+    if (validAccounts.has(target.account_id)) {
+      nextTargets[key] = target;
+    } else {
+      targetsChanged = true;
+    }
+  }
+
+  return {
+    selectedAccountIds:
+      nextAccountIds.length === selectedAccountIds.length
+        ? selectedAccountIds
+        : nextAccountIds,
+    selectedTargets: targetsChanged ? nextTargets : selectedTargets,
+  };
+}
+
+function persistPrefsFromState(state: AppStoreState): void {
+  const prefs: UiPreferences = {
+    themeMode: state.themeMode,
+    exportOutputDir: state.exportOutputDir,
+    mediaPolicy: state.mediaPolicy,
+    maxFileSizeMb: state.maxFileSizeMb,
+    incremental: state.incremental,
+    exportMarkdown: state.exportMarkdown,
+    exportJsonl: state.exportJsonl,
+    forceCloseRunning: state.forceCloseRunning,
+  };
+  saveUiPreferences(prefs);
+}
+
+const initialPrefs = loadUiPreferences();
+
 export const useAppStore = create<AppStoreState>()((set, get) => ({
   activeView: "workspace",
-  themeMode: "system",
+  themeMode: initialPrefs.themeMode,
 
   clients: [],
   scanning: false,
@@ -199,16 +272,18 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
   selectedTargets: {},
 
   syncing: false,
+  syncingClientId: null,
+  cancellingSync: false,
   syncStatusText: null,
   syncProgress: null,
 
-  exportOutputDir: "",
-  mediaPolicy: "documents_and_images",
-  maxFileSizeMb: 50,
-  incremental: false,
-  exportMarkdown: true,
-  exportJsonl: true,
-  forceCloseRunning: false,
+  exportOutputDir: initialPrefs.exportOutputDir,
+  mediaPolicy: initialPrefs.mediaPolicy,
+  maxFileSizeMb: initialPrefs.maxFileSizeMb,
+  incremental: initialPrefs.incremental,
+  exportMarkdown: initialPrefs.exportMarkdown,
+  exportJsonl: initialPrefs.exportJsonl,
+  forceCloseRunning: initialPrefs.forceCloseRunning,
   exporting: false,
   cancelling: false,
   exportProgress: null,
@@ -217,20 +292,26 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
 
   exportHistory: [],
   historyLoading: false,
+  historyLoaded: false,
 
   settingsClientId: null,
   passcodeClientId: null,
   bannerError: null,
   pendingRetryAction: null,
+  pendingRetryClientId: null,
 
   setActiveView: (view) => {
+    const prev = get().activeView;
     set({ activeView: view });
-    if (view === "history") {
+    if (view === "history" && (prev !== "history" || !get().historyLoaded)) {
       void get().loadHistory();
     }
   },
 
-  setThemeMode: (mode) => set({ themeMode: mode }),
+  setThemeMode: (themeMode) => {
+    set({ themeMode });
+    persistPrefsFromState(get());
+  },
 
   setSelectedClientId: (clientId) => set({ selectedClientId: clientId }),
 
@@ -252,6 +333,9 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
   },
 
   setKeyword: async (keyword) => {
+    if (get().keyword === keyword) {
+      return;
+    }
     set({ keyword });
     await get().refreshDialogs();
   },
@@ -304,22 +388,70 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
 
   clearSelection: () => set({ selectedTargets: {} }),
 
-  setExportOutputDir: (exportOutputDir) => set({ exportOutputDir }),
-  setMediaPolicy: (mediaPolicy) => set({ mediaPolicy }),
-  setMaxFileSizeMb: (maxFileSizeMb) =>
-    set({ maxFileSizeMb: sanitizeMaxFileSizeMb(maxFileSizeMb) }),
-  setIncremental: (incremental) => set({ incremental }),
-  setExportMarkdown: (exportMarkdown) => set({ exportMarkdown }),
-  setExportJsonl: (exportJsonl) => set({ exportJsonl }),
-  setForceCloseRunning: (forceCloseRunning) => set({ forceCloseRunning }),
+  setExportOutputDir: (exportOutputDir) => {
+    set({ exportOutputDir });
+    persistPrefsFromState(get());
+  },
+  setMediaPolicy: (mediaPolicy) => {
+    set({ mediaPolicy });
+    persistPrefsFromState(get());
+  },
+  setMaxFileSizeMb: (maxFileSizeMb) => {
+    set({ maxFileSizeMb: sanitizeMaxFileSizeMb(maxFileSizeMb) });
+    persistPrefsFromState(get());
+  },
+  setIncremental: (incremental) => {
+    set({ incremental });
+    persistPrefsFromState(get());
+  },
+  setExportMarkdown: (exportMarkdown) => {
+    set({ exportMarkdown });
+    persistPrefsFromState(get());
+  },
+  setExportJsonl: (exportJsonl) => {
+    set({ exportJsonl });
+    persistPrefsFromState(get());
+  },
+  setForceCloseRunning: (forceCloseRunning) => {
+    set({ forceCloseRunning });
+    persistPrefsFromState(get());
+  },
 
   openSettingsModal: (settingsClientId) => set({ settingsClientId }),
-  openPasscodeModal: (passcodeClientId) => set({ passcodeClientId }),
-  clearBannerError: () => set({ bannerError: null, pendingRetryAction: null }),
+
+  openPasscodeModal: (passcodeClientId) => {
+    if (passcodeClientId === null) {
+      set((state) => {
+        const shouldClearPending =
+          state.pendingRetryClientId !== null &&
+          state.pendingRetryClientId === state.passcodeClientId;
+        return {
+          passcodeClientId: null,
+          pendingRetryAction: shouldClearPending ? null : state.pendingRetryAction,
+          pendingRetryClientId: shouldClearPending ? null : state.pendingRetryClientId,
+        };
+      });
+    } else {
+      set({ passcodeClientId });
+    }
+  },
+
+  clearBannerError: () =>
+    set({ bannerError: null, pendingRetryAction: null, pendingRetryClientId: null }),
+
+  reportError: (err) => set({ bannerError: parseUiError(err) }),
+
+  openPath: async (targetPath) => {
+    try {
+      await openPathInExplorer(targetPath);
+    } catch (err) {
+      set({ bannerError: parseUiError(err) });
+    }
+  },
 
   retryPendingAction: async () => {
     const action = get().pendingRetryAction;
-    set({ bannerError: null, pendingRetryAction: null });
+    set({ bannerError: null, pendingRetryAction: null, pendingRetryClientId: null });
     if (action) {
       await action();
     }
@@ -331,37 +463,65 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
   },
 
   scanClients: async () => {
+    const seq = ++latestScanSeq;
     set({ scanning: true });
     try {
       const clients = await scanLocalClients();
+      if (seq !== latestScanSeq) {
+        return;
+      }
       set((state) => {
         const stillExists =
           state.selectedClientId &&
           clients.some((c) => c.id === state.selectedClientId);
+        const pruned = pruneAccountReferences(
+          clients,
+          state.selectedAccountIds,
+          state.selectedTargets,
+        );
         return {
           clients,
           scanning: false,
           selectedClientId: stillExists
             ? state.selectedClientId
             : (clients[0]?.id ?? null),
+          selectedAccountIds: pruned.selectedAccountIds,
+          selectedTargets: pruned.selectedTargets,
         };
       });
     } catch (err) {
-      set({ scanning: false, bannerError: parseUiError(err) });
+      if (seq === latestScanSeq) {
+        set({ scanning: false, bannerError: parseUiError(err) });
+      }
     }
   },
 
   addScanRootDir: async (path) => {
+    const seq = ++latestScanSeq;
     set({ scanning: true, bannerError: null });
     try {
       const clients = await addScanRoot(path);
-      set((state) => ({
-        clients,
-        scanning: false,
-        selectedClientId: state.selectedClientId ?? (clients[0]?.id ?? null),
-      }));
+      if (seq !== latestScanSeq) {
+        return;
+      }
+      set((state) => {
+        const pruned = pruneAccountReferences(
+          clients,
+          state.selectedAccountIds,
+          state.selectedTargets,
+        );
+        return {
+          clients,
+          scanning: false,
+          selectedClientId: state.selectedClientId ?? (clients[0]?.id ?? null),
+          selectedAccountIds: pruned.selectedAccountIds,
+          selectedTargets: pruned.selectedTargets,
+        };
+      });
     } catch (err) {
-      set({ scanning: false, bannerError: parseUiError(err) });
+      if (seq === latestScanSeq) {
+        set({ scanning: false, bannerError: parseUiError(err) });
+      }
     }
   },
 
@@ -375,6 +535,11 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
   },
 
   applyUnlockedClient: (updated) => {
+    const { pendingRetryAction, pendingRetryClientId } = get();
+    const shouldTriggerRetry =
+      pendingRetryAction !== null &&
+      (pendingRetryClientId === null || pendingRetryClientId === updated.id);
+
     set((state) => ({
       clients: state.clients.map((c) => (c.id === updated.id ? updated : c)),
       passcodeClientId: null,
@@ -382,11 +547,12 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
         state.bannerError?.code === "passcode_required"
           ? null
           : state.bannerError,
+      pendingRetryAction: shouldTriggerRetry ? null : state.pendingRetryAction,
+      pendingRetryClientId: shouldTriggerRetry ? null : state.pendingRetryClientId,
     }));
-    const retry = get().pendingRetryAction;
-    if (retry) {
-      set({ pendingRetryAction: null });
-      void retry();
+
+    if (shouldTriggerRetry && pendingRetryAction) {
+      void pendingRetryAction();
     }
   },
 
@@ -478,7 +644,21 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
       customEndDate,
       selectedChatTypes,
       forceCloseRunning,
+      syncing,
+      exporting,
     } = get();
+    if (syncing || exporting) {
+      set({
+        bannerError: {
+          code: "invalid_input",
+          message: "当前已有任务正在执行，请等待完成或先取消",
+          detail: null,
+          retryable: false,
+        },
+      });
+      return;
+    }
+
     const targetClient = clients.find((c) => c.id === clientId);
     const clientAccountSet = new Set(
       (targetClient?.accounts ?? []).map((a) => a.id),
@@ -494,6 +674,8 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
     if (start_ts !== null && end_ts !== null && start_ts > end_ts) {
       set({
         syncing: false,
+        syncingClientId: null,
+        cancellingSync: false,
         syncStatusText: null,
         bannerError: {
           code: "invalid_input",
@@ -507,10 +689,13 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
 
     set({
       syncing: true,
+      syncingClientId: clientId,
+      cancellingSync: false,
       syncStatusText: "正在连接并同步活跃会话...",
       syncProgress: null,
       bannerError: null,
       pendingRetryAction: null,
+      pendingRetryClientId: null,
     });
 
     try {
@@ -531,6 +716,8 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
             statusText = `正在拉取账号 ${evt.display_name || evt.account_id} 的会话...`;
           } else if (evt.event === "fetching_dialogs") {
             statusText = `已扫描 ${evt.scanned_count} 个会话，匹配 ${evt.matched_count} 个`;
+          } else if (evt.event === "account_completed") {
+            statusText = `账号 ${evt.account_id} 同步完成，共 ${evt.dialog_count} 个会话`;
           } else if (evt.event === "finished") {
             statusText = `同步完成，共 ${evt.total_dialogs} 个活跃会话`;
           } else if (evt.event === "failed") {
@@ -542,6 +729,8 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
 
       set((state) => ({
         syncing: false,
+        syncingClientId: null,
+        cancellingSync: false,
         knownFolders: mergeSortedFolders(state.knownFolders, syncedDialogs),
       }));
       await get().scanClients();
@@ -549,14 +738,23 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
     } catch (err) {
       const uiErr = parseUiError(err);
       if (uiErr.code === "cancelled") {
-        set({ syncing: false, syncStatusText: "同步已取消" });
+        set({
+          syncing: false,
+          syncingClientId: null,
+          cancellingSync: false,
+          syncStatusText: "同步已取消",
+        });
         return;
       }
       if (uiErr.code === "passcode_required") {
+        const targetCid = extractClientIdFromError(uiErr) ?? clientId;
         set({
           syncing: false,
+          syncingClientId: null,
+          cancellingSync: false,
           syncStatusText: null,
-          passcodeClientId: extractClientIdFromError(uiErr) ?? clientId,
+          passcodeClientId: targetCid,
+          pendingRetryClientId: targetCid,
           pendingRetryAction: () => get().syncClientDialogs(clientId, forceCloseOverride),
         });
         return;
@@ -564,18 +762,54 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
       if (uiErr.code === "client_running_confirmation_required") {
         set({
           syncing: false,
+          syncingClientId: null,
+          cancellingSync: false,
           syncStatusText: null,
           bannerError: uiErr,
+          pendingRetryClientId: null,
           pendingRetryAction: () => get().syncClientDialogs(clientId, true),
         });
         return;
       }
-      set({ syncing: false, syncStatusText: null, bannerError: uiErr });
+      set({
+        syncing: false,
+        syncingClientId: null,
+        cancellingSync: false,
+        syncStatusText: null,
+        bannerError: uiErr,
+      });
+    }
+  },
+
+  cancelSync: async () => {
+    set({
+      cancellingSync: true,
+      syncStatusText: "正在取消同步并恢复客户端...",
+    });
+    try {
+      await cancelActiveTask();
+    } catch (err) {
+      set({
+        cancellingSync: false,
+        bannerError: parseUiError(err),
+      });
     }
   },
 
   startExport: async (forceCloseOverride) => {
     const state = get();
+    if (state.syncing || state.exporting) {
+      set({
+        bannerError: {
+          code: "invalid_input",
+          message: "当前已有同步或导出任务正在执行，请等待完成或先取消",
+          detail: null,
+          retryable: false,
+        },
+      });
+      return;
+    }
+
     const targets = Object.values(state.selectedTargets);
     if (targets.length === 0) {
       set({
@@ -624,6 +858,7 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
       lastExportSummary: null,
       bannerError: null,
       pendingRetryAction: null,
+      pendingRetryClientId: null,
       exportLiveStats: {
         runId: "",
         currentTitle: "正在准备导出任务...",
@@ -822,11 +1057,13 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
         return;
       }
       if (uiErr.code === "passcode_required") {
-        const cid = extractClientIdFromError(uiErr);
+        const cid = extractClientIdFromError(uiErr) ?? state.selectedClientId;
         set({
           exporting: false,
           cancelling: false,
-          passcodeClientId: cid ?? state.selectedClientId,
+          exportLiveStats: null,
+          passcodeClientId: cid,
+          pendingRetryClientId: cid,
           pendingRetryAction: () => get().startExport(forceCloseOverride),
         });
         return;
@@ -835,7 +1072,9 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
         set({
           exporting: false,
           cancelling: false,
+          exportLiveStats: null,
           bannerError: uiErr,
+          pendingRetryClientId: null,
           pendingRetryAction: () => get().startExport(true),
         });
         return;
@@ -843,6 +1082,7 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
       set({
         exporting: false,
         cancelling: false,
+        exportLiveStats: null,
         bannerError: uiErr,
       });
     }
@@ -858,17 +1098,25 @@ export const useAppStore = create<AppStoreState>()((set, get) => ({
     try {
       await cancelActiveTask();
     } catch (err) {
-      set({ bannerError: parseUiError(err) });
+      set({
+        cancelling: false,
+        bannerError: parseUiError(err),
+      });
     }
   },
 
   loadHistory: async () => {
+    const seq = ++latestHistorySeq;
     set({ historyLoading: true });
     try {
       const exportHistory = await getExportHistory();
-      set({ exportHistory, historyLoading: false });
+      if (seq === latestHistorySeq) {
+        set({ exportHistory, historyLoading: false, historyLoaded: true });
+      }
     } catch (err) {
-      set({ historyLoading: false, bannerError: parseUiError(err) });
+      if (seq === latestHistorySeq) {
+        set({ historyLoading: false, bannerError: parseUiError(err) });
+      }
     }
   },
 }));
