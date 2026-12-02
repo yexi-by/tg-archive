@@ -8,7 +8,6 @@ use grammers_session::SessionData;
 use grammers_session::storages::MemorySession;
 use grammers_session::types::{PeerId, PeerInfo};
 use hermes_tdata::{Account, Error as HermesError, TDesktop};
-use zeroize::Zeroizing;
 
 use crate::error::{AppError, AppResult};
 use crate::models::AccountSlot;
@@ -18,13 +17,10 @@ pub const TELEGRAM_DESKTOP_API_ID: i32 = 2040;
 
 const TDATA_MAGIC: [u8; 4] = *b"TDF$";
 
-/// 线程安全的内存本地密码保险库。
-///
-/// 密码统一由 [`Zeroizing<String>`] 封装，在移除、覆盖或释放时自动清零内存；
-/// 绝不落盘，也不输出到调试日志。
+/// 线程安全的内存本地密码存储（仅存于运行期内存，不落盘）。
 #[derive(Default)]
 pub struct PasscodeVault {
-    entries: RwLock<HashMap<String, Zeroizing<String>>>,
+    entries: RwLock<HashMap<String, String>>,
 }
 
 impl PasscodeVault {
@@ -37,13 +33,10 @@ impl PasscodeVault {
             .entries
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.insert(
-            client_id.to_string(),
-            Zeroizing::new(passcode.to_string()),
-        );
+        guard.insert(client_id.to_string(), passcode.to_string());
     }
 
-    pub fn get_passcode(&self, client_id: &str) -> Option<Zeroizing<String>> {
+    pub fn get_passcode(&self, client_id: &str) -> Option<String> {
         let guard = self
             .entries
             .read()
@@ -199,8 +192,8 @@ pub fn bridge_account_to_session(
         )));
     }
 
-    let auth_key = Zeroizing::new(*account.auth_key_bytes());
-    let is_all_zero = auth_key.iter().fold(0u8, |acc, &b| acc | b) == 0;
+    let auth_key = *account.auth_key_bytes();
+    let is_all_zero = auth_key.iter().all(|&b| b == 0);
     if is_all_zero {
         return Err(AppError::Telegram(format!(
             "槽位 {slot_index} 的认证密钥为空"
@@ -215,7 +208,7 @@ pub fn bridge_account_to_session(
     let dc_opt = session_data.dc_options.get_mut(&dc_id).ok_or_else(|| {
         AppError::Telegram(format!("缺少数据中心 {dc_id} 的连接配置"))
     })?;
-    dc_opt.auth_key = Some(*auth_key);
+    dc_opt.auth_key = Some(auth_key);
 
     if PeerId::user(user_id).is_some() {
         let peer = PeerInfo::User {
@@ -697,7 +690,7 @@ pub(crate) mod tests {
         let relocked = inspect_tdata(
             "client_locked",
             dir.path(),
-            vault.get_passcode("client_locked").as_deref().map(String::as_str),
+            vault.get_passcode("client_locked").as_deref(),
         )
         .expect("re-inspect after relock");
         assert_eq!(relocked, TdataInspection::PasscodeRequired);

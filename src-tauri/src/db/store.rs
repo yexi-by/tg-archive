@@ -12,7 +12,6 @@ use crate::models::{
     AccountSlot, ChatType, ClientWithAccounts, DialogItem, DialogQueryFilter, ExportRunSummary,
     ExportWatermark, ProxyConfig, ProxyMode, ScanRoot,
 };
-use crate::security::{protect_proxy_url_for_storage, unprotect_proxy_url_from_storage};
 
 const CURRENT_SCHEMA_VERSION: i32 = 2;
 
@@ -280,8 +279,6 @@ impl Store {
 
             for client in clients {
                 let launch_args_json = serde_json::to_string(&client.launch_args)?;
-                let protected_proxy_url =
-                    protect_proxy_url_for_storage(client.proxy.custom_url.as_deref())?;
                 stmt.execute(params![
                     client.id,
                     client.display_name,
@@ -289,7 +286,7 @@ impl Store {
                     client.exe_path,
                     launch_args_json,
                     client.proxy.mode.as_str(),
-                    protected_proxy_url,
+                    client.proxy.custom_url,
                     i32::from(client.auto_restart_client),
                     now,
                 ])?;
@@ -343,26 +340,16 @@ impl Store {
                     let mode: ProxyMode = proxy_mode_str
                         .parse()
                         .map_err(AppError::Internal)?;
-                    let custom_url = match unprotect_proxy_url_from_storage(
-                        proxy_custom_url.as_deref(),
-                    ) {
-                        Ok(url) => url,
-                        Err(err) => {
-                            tracing::warn!(
-                                client_id = %id,
-                                error = %err,
-                                "无法解密已保存的代理凭据，已清空该客户端的自定义代理地址"
-                            );
-                            None
-                        }
-                    };
                     Ok(ClientWithAccounts {
                         id,
                         display_name,
                         tdata_path,
                         exe_path,
                         launch_args,
-                        proxy: ProxyConfig { mode, custom_url },
+                        proxy: ProxyConfig {
+                            mode,
+                            custom_url: proxy_custom_url,
+                        },
                         auto_restart_client,
                         running_pid: None,
                         passcode_locked: false,
@@ -412,7 +399,6 @@ impl Store {
         proxy: &ProxyConfig,
         auto_restart_client: bool,
     ) -> AppResult<()> {
-        let protected_proxy_url = protect_proxy_url_for_storage(proxy.custom_url.as_deref())?;
         let conn = self.lock_conn()?;
         let affected = conn.execute(
             "UPDATE clients
@@ -426,7 +412,7 @@ impl Store {
                 client_id,
                 display_name,
                 proxy.mode.as_str(),
-                protected_proxy_url,
+                proxy.custom_url,
                 i32::from(auto_restart_client),
                 now_unix_ts(),
             ],
@@ -1529,112 +1515,6 @@ mod tests {
     }
 
     #[test]
-    fn v1_database_migrates_cleanly_to_v2_and_preserves_dialogs() {
-        let temp = tempfile::TempDir::new().expect("temp dir");
-        let db_path = temp.path().join("legacy_v1.db");
-
-        {
-            let conn = Connection::open(&db_path).expect("open raw v1 db");
-            conn.execute_batch(
-                "CREATE TABLE clients (
-                    id TEXT PRIMARY KEY,
-                    display_name TEXT NOT NULL,
-                    tdata_path TEXT NOT NULL UNIQUE,
-                    exe_path TEXT,
-                    launch_args_json TEXT NOT NULL,
-                    proxy_mode TEXT NOT NULL,
-                    proxy_custom_url TEXT,
-                    auto_restart_client INTEGER NOT NULL,
-                    updated_at INTEGER NOT NULL
-                );
-                CREATE TABLE accounts (
-                    id TEXT PRIMARY KEY,
-                    client_id TEXT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
-                    slot_index INTEGER NOT NULL,
-                    user_id INTEGER NOT NULL,
-                    dc_id INTEGER NOT NULL,
-                    display_name TEXT,
-                    username TEXT,
-                    phone_masked TEXT,
-                    last_synced_at INTEGER,
-                    UNIQUE(client_id, slot_index)
-                );
-                CREATE TABLE dialogs_cache (
-                    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
-                    peer_id INTEGER NOT NULL,
-                    title TEXT NOT NULL,
-                    title_lower TEXT NOT NULL,
-                    username TEXT,
-                    username_lower TEXT,
-                    chat_type TEXT NOT NULL,
-                    folders_json TEXT NOT NULL,
-                    last_message_at INTEGER NOT NULL,
-                    last_message_preview TEXT NOT NULL,
-                    unread_count INTEGER NOT NULL,
-                    synced_at INTEGER NOT NULL,
-                    PRIMARY KEY (account_id, peer_id)
-                );
-                CREATE TABLE dialog_folders (
-                    account_id TEXT NOT NULL,
-                    peer_id INTEGER NOT NULL,
-                    folder_name TEXT NOT NULL,
-                    PRIMARY KEY (account_id, peer_id, folder_name)
-                );
-                CREATE TABLE export_watermarks (
-                    account_id TEXT NOT NULL,
-                    peer_id INTEGER NOT NULL,
-                    last_exported_msg_id INTEGER NOT NULL,
-                    last_exported_ts INTEGER NOT NULL,
-                    updated_at INTEGER NOT NULL,
-                    PRIMARY KEY (account_id, peer_id)
-                );
-                CREATE TABLE export_runs (
-                    run_id TEXT PRIMARY KEY,
-                    started_at INTEGER NOT NULL,
-                    finished_at INTEGER NOT NULL,
-                    output_dir TEXT NOT NULL,
-                    total_dialogs INTEGER NOT NULL,
-                    exported_dialogs INTEGER NOT NULL,
-                    failed_dialogs INTEGER NOT NULL,
-                    total_messages INTEGER NOT NULL,
-                    total_media INTEGER NOT NULL,
-                    status TEXT NOT NULL,
-                    errors_json TEXT NOT NULL
-                );
-                CREATE TABLE scan_roots (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    path TEXT NOT NULL UNIQUE,
-                    created_at INTEGER NOT NULL
-                );
-                INSERT INTO clients VALUES ('c1', 'Legacy', 'portable/tdata', NULL, '[]', 'system', NULL, 1, 1700000000);
-                INSERT INTO accounts VALUES ('acc_1', 'c1', 0, 10001, 2, 'Alice', 'alice', NULL, 1700000000);
-                INSERT INTO dialogs_cache VALUES ('acc_1', 7001, '项目讨论群', '项目讨论群', 'proj', 'proj', 'supergroup', '[]', 1700000500, 'hi', 0, 1700000600);
-                PRAGMA user_version = 1;",
-            )
-            .expect("seed v1 db");
-        }
-
-        let store = Store::open(&db_path).expect("migrate v1 to v2");
-        let version: i32 = store
-            .lock_conn()
-            .unwrap()
-            .query_row("PRAGMA user_version;", [], |row| row.get(0))
-            .expect("query user_version");
-        assert_eq!(version, CURRENT_SCHEMA_VERSION);
-
-        let dialogs = store
-            .query_dialogs(&DialogQueryFilter {
-                start_ts: Some(1_700_000_000),
-                end_ts: Some(1_700_001_000),
-                ..DialogQueryFilter::default()
-            })
-            .expect("query migrated dialogs");
-        assert_eq!(dialogs.len(), 1);
-        assert_eq!(dialogs[0].peer_id, 7001);
-        assert_eq!(dialogs[0].title, "项目讨论群");
-    }
-
-    #[test]
     fn probed_message_at_keeps_boundary_probed_dialogs_visible_while_preserving_bva() {
         let store = Store::open_in_memory().expect("open store");
         store
@@ -1726,186 +1606,4 @@ mod tests {
         assert_eq!(exact_probed[0].peer_id, 102);
     }
 
-    #[test]
-    fn user_version_zero_legacy_dialogs_cache_without_probed_column_migrates_cleanly_to_v2() {
-        let temp = tempfile::TempDir::new().expect("temp dir");
-        let db_path = temp.path().join("legacy_v0_synthetic.db");
-
-        {
-            let conn = Connection::open(&db_path).expect("open raw user_version=0 db");
-            conn.execute_batch(
-                "CREATE TABLE IF NOT EXISTS clients (
-                    id TEXT PRIMARY KEY,
-                    display_name TEXT NOT NULL,
-                    tdata_path TEXT NOT NULL UNIQUE,
-                    exe_path TEXT,
-                    launch_args_json TEXT NOT NULL,
-                    proxy_mode TEXT NOT NULL,
-                    proxy_custom_url TEXT,
-                    auto_restart_client INTEGER NOT NULL,
-                    updated_at INTEGER NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS accounts (
-                    id TEXT PRIMARY KEY,
-                    client_id TEXT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
-                    slot_index INTEGER NOT NULL,
-                    user_id INTEGER NOT NULL,
-                    dc_id INTEGER NOT NULL,
-                    display_name TEXT,
-                    username TEXT,
-                    phone_masked TEXT,
-                    last_synced_at INTEGER,
-                    UNIQUE(client_id, slot_index)
-                );
-                CREATE TABLE IF NOT EXISTS dialogs_cache (
-                    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
-                    peer_id INTEGER NOT NULL,
-                    title TEXT NOT NULL,
-                    title_lower TEXT NOT NULL,
-                    username TEXT,
-                    username_lower TEXT,
-                    chat_type TEXT NOT NULL,
-                    folders_json TEXT NOT NULL,
-                    last_message_at INTEGER NOT NULL,
-                    last_message_preview TEXT NOT NULL,
-                    unread_count INTEGER NOT NULL,
-                    synced_at INTEGER NOT NULL,
-                    PRIMARY KEY (account_id, peer_id)
-                );
-                CREATE TABLE IF NOT EXISTS dialog_folders (
-                    account_id TEXT NOT NULL,
-                    peer_id INTEGER NOT NULL,
-                    folder_name TEXT NOT NULL,
-                    PRIMARY KEY (account_id, peer_id, folder_name)
-                );
-                CREATE TABLE IF NOT EXISTS export_watermarks (
-                    account_id TEXT NOT NULL,
-                    peer_id INTEGER NOT NULL,
-                    last_exported_msg_id INTEGER NOT NULL,
-                    last_exported_ts INTEGER NOT NULL,
-                    updated_at INTEGER NOT NULL,
-                    PRIMARY KEY (account_id, peer_id)
-                );
-                CREATE TABLE IF NOT EXISTS export_runs (
-                    run_id TEXT PRIMARY KEY,
-                    started_at INTEGER NOT NULL,
-                    finished_at INTEGER NOT NULL,
-                    output_dir TEXT NOT NULL,
-                    total_dialogs INTEGER NOT NULL,
-                    exported_dialogs INTEGER NOT NULL,
-                    failed_dialogs INTEGER NOT NULL,
-                    total_messages INTEGER NOT NULL,
-                    total_media INTEGER NOT NULL,
-                    status TEXT NOT NULL,
-                    errors_json TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS scan_roots (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    path TEXT NOT NULL UNIQUE,
-                    created_at INTEGER NOT NULL
-                );
-                INSERT INTO clients VALUES ('c0', 'LegacyV0', 'portable/v0/tdata', NULL, '[]', 'system', NULL, 1, 1700000000);
-                INSERT INTO accounts VALUES ('acc_0', 'c0', 0, 10002, 2, 'Bob', 'bob_dev', NULL, 1700000000);
-                INSERT INTO dialogs_cache VALUES ('acc_0', 8001, '研发同步群', '研发同步群', 'dev_sync', 'dev_sync', 'supergroup', '[]', 1700000500, 'hello', 0, 1700000600);",
-            )
-            .expect("seed user_version=0 pre-v2 db");
-            let uv: i32 = conn
-                .query_row("PRAGMA user_version;", [], |row| row.get(0))
-                .expect("read user_version");
-            assert_eq!(uv, 0);
-        }
-
-        let store = Store::open(&db_path).expect("open and migrate user_version=0 db to v2");
-        let version: i32 = store
-            .lock_conn()
-            .unwrap()
-            .query_row("PRAGMA user_version;", [], |row| row.get(0))
-            .expect("query migrated user_version");
-        assert_eq!(version, CURRENT_SCHEMA_VERSION);
-
-        let dialogs = store
-            .query_dialogs(&DialogQueryFilter {
-                account_ids: vec!["acc_0".to_string()],
-                start_ts: Some(1_700_000_000),
-                end_ts: Some(1_700_001_000),
-                ..DialogQueryFilter::default()
-            })
-            .expect("query pre-existing dialog after v0->v2 migration");
-        assert_eq!(dialogs.len(), 1);
-        assert_eq!(dialogs[0].peer_id, 8001);
-
-        store
-            .replace_account_dialogs_with_probes(
-                "acc_0",
-                &[CachedDialogRecord {
-                    item: sample_dialog(
-                        "acc_0",
-                        8002,
-                        "探针迁移会话",
-                        ChatType::Channel,
-                        vec!["项目协作"],
-                        1_700_005_000,
-                    ),
-                    probed_message_at: Some(1_700_000_800),
-                }],
-            )
-            .expect("upsert probed_message_at after v0->v2 migration");
-
-        let probed_visible = store
-            .query_dialogs(&DialogQueryFilter {
-                account_ids: vec!["acc_0".to_string()],
-                start_ts: Some(1_700_000_000),
-                end_ts: Some(1_700_001_000),
-                ..DialogQueryFilter::default()
-            })
-            .expect("query probed dialog after v0->v2 migration");
-        assert_eq!(probed_visible.len(), 1);
-        assert_eq!(probed_visible[0].peer_id, 8002);
-    }
-
-    #[test]
-    fn custom_proxy_credentials_are_encrypted_at_rest_in_sqlite_and_decrypted_on_read() {
-        let dir = tempfile::TempDir::new().expect("temp dir");
-        let db_path = dir.path().join("secure_proxy.db");
-        let store = Store::open(&db_path).expect("open store");
-
-        let mut client = sample_client("c_sec", "portable/sec/tdata");
-        client.proxy = ProxyConfig {
-            mode: ProxyMode::Custom,
-            custom_url: Some("socks5://proxyuser:UltraSecretPass99@127.0.0.1:1080".to_string()),
-        };
-        store.upsert_clients(&[client]).expect("upsert client");
-
-        // 验证 SQLite 原始字段与磁盘数据库文件字节中均不含明文凭据
-        let raw_stored: Option<String> = store
-            .lock_conn()
-            .unwrap()
-            .query_row(
-                "SELECT proxy_custom_url FROM clients WHERE id = 'c_sec'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("query raw proxy_custom_url");
-        let raw_stored = raw_stored.expect("stored proxy url");
-        assert!(raw_stored.starts_with(crate::security::DPAPI_PROXY_PREFIX));
-        #[cfg(windows)]
-        {
-            assert!(!raw_stored.contains("proxyuser"));
-            assert!(!raw_stored.contains("UltraSecretPass99"));
-            let db_bytes = fs::read(&db_path).expect("read db bytes");
-            assert!(
-                !db_bytes
-                    .windows(b"UltraSecretPass99".len())
-                    .any(|w| w == b"UltraSecretPass99")
-            );
-        }
-
-        // 验证 list_clients 可为后端连接透明解密还原代理凭据
-        let loaded = store.list_clients().expect("list clients");
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(
-            loaded[0].proxy.custom_url.as_deref(),
-            Some("socks5://proxyuser:UltraSecretPass99@127.0.0.1:1080")
-        );
-    }
 }

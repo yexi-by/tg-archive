@@ -156,9 +156,9 @@ describe("界面组件无障碍、取消同步与错误反馈", () => {
     });
   });
 
-  it("客户端设置弹窗支持按 Escape 关闭并展示脱敏凭据 DPAPI 提示", async () => {
+  it("客户端设置弹窗支持按 Escape 关闭并回显自定义代理地址", async () => {
     const client = makeClient("client_proxy", "代理客户端", {
-      proxy: { mode: "custom", custom_url: "socks5://***@127.0.0.1:1080" },
+      proxy: { mode: "custom", custom_url: "socks5://127.0.0.1:1080" },
     });
     mockTauri.scanLocalClients.mockResolvedValue([client]);
 
@@ -167,7 +167,7 @@ describe("界面组件无障碍、取消同步与错误反馈", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "设置" }));
     expect(await screen.findByRole("dialog", { name: "客户端设置" })).toBeTruthy();
-    expect(screen.getByText(/已通过系统 DPAPI 加密保护代理凭据/)).toBeTruthy();
+    expect(screen.getByDisplayValue("socks5://127.0.0.1:1080")).toBeTruthy();
 
     fireEvent.keyDown(document, { key: "Escape" });
     await waitFor(() => {

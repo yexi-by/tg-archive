@@ -333,7 +333,7 @@ pub fn scan_clients(
         let passcode = vault.get_passcode(&client_id);
 
         let (passcode_locked, passcode_unlocked, accounts) =
-            match inspect_tdata(&client_id, &candidate.tdata_path, passcode.as_deref().map(String::as_str)) {
+            match inspect_tdata(&client_id, &candidate.tdata_path, passcode.as_deref()) {
                 Ok(TdataInspection::Unlocked {
                     uses_passcode,
                     accounts,
@@ -723,75 +723,32 @@ mod tests {
         fs::write(tdata_dir.join("key_datas"), b"placeholder").expect("write marker");
     }
 
-    fn write_synthetic_unicode_lnk(
+    fn write_test_shortcut_lnk(
         lnk_path: &Path,
         target_exe: &Path,
         working_dir: &Path,
         args: &str,
     ) {
-        let mut flags: u32 = 0x0000_0080 | 0x0000_0002 | 0x0000_0010 | 0x0000_0020; // 快捷方式标志位：Unicode + LinkInfo + 工作目录 + 命令行参数
-        if args.is_empty() {
-            flags &= !0x0000_0020;
+        #[cfg(windows)]
+        {
+            let ps_script = format!(
+                "$ws = New-Object -ComObject WScript.Shell; \
+                 $s = $ws.CreateShortcut('{}'); \
+                 $s.TargetPath = '{}'; \
+                 $s.WorkingDirectory = '{}'; \
+                 $s.Arguments = '{}'; \
+                 $s.Save()",
+                lnk_path.display().to_string().replace('\'', "''"),
+                target_exe.display().to_string().replace('\'', "''"),
+                working_dir.display().to_string().replace('\'', "''"),
+                args.replace('\'', "''"),
+            );
+            let status = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-Command", &ps_script])
+                .status()
+                .expect("调用 powershell 生成测试快捷方式");
+            assert!(status.success());
         }
-        let clsid: [u8; 16] = [
-            0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x46,
-        ];
-
-        let target_str = target_exe.to_string_lossy().into_owned();
-        let mut ansi_bytes = target_str.as_bytes().to_vec();
-        ansi_bytes.push(0);
-        let mut utf16_bytes = Vec::new();
-        for u in target_str.encode_utf16() {
-            utf16_bytes.extend_from_slice(&u.to_le_bytes());
-        }
-        utf16_bytes.extend_from_slice(&0u16.to_le_bytes());
-
-        let header_size: u32 = 36;
-        let vol_table = [16u32.to_le_bytes(), 3u32.to_le_bytes(), 0u32.to_le_bytes(), 16u32.to_le_bytes()]
-            .concat();
-        let local_base_off = header_size + vol_table.len() as u32;
-        let suffix_off = local_base_off + ansi_bytes.len() as u32;
-        let local_base_uni_off = suffix_off + 1;
-        let suffix_uni_off = local_base_uni_off + utf16_bytes.len() as u32;
-        let total_info_size = suffix_uni_off + 2;
-
-        let mut out = vec![0u8; 76];
-        out[0..4].copy_from_slice(&0x4Cu32.to_le_bytes());
-        out[4..20].copy_from_slice(&clsid);
-        out[20..24].copy_from_slice(&flags.to_le_bytes());
-
-        out.extend_from_slice(&total_info_size.to_le_bytes());
-        out.extend_from_slice(&header_size.to_le_bytes());
-        out.extend_from_slice(&1u32.to_le_bytes());
-        out.extend_from_slice(&header_size.to_le_bytes());
-        out.extend_from_slice(&local_base_off.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&suffix_off.to_le_bytes());
-        out.extend_from_slice(&local_base_uni_off.to_le_bytes());
-        out.extend_from_slice(&suffix_uni_off.to_le_bytes());
-        out.extend_from_slice(&vol_table);
-        out.extend_from_slice(&ansi_bytes);
-        out.push(0); // 空 ANSI 路径后缀
-        out.extend_from_slice(&utf16_bytes);
-        out.extend_from_slice(&0u16.to_le_bytes()); // 空 UTF-16 路径后缀
-
-        let wd_str = working_dir.to_string_lossy().into_owned();
-        let wd_units: Vec<u16> = wd_str.encode_utf16().collect();
-        out.extend_from_slice(&(wd_units.len() as u16).to_le_bytes());
-        for u in wd_units {
-            out.extend_from_slice(&u.to_le_bytes());
-        }
-
-        if !args.is_empty() {
-            let arg_units: Vec<u16> = args.encode_utf16().collect();
-            out.extend_from_slice(&(arg_units.len() as u16).to_le_bytes());
-            for u in arg_units {
-                out.extend_from_slice(&u.to_le_bytes());
-            }
-        }
-        out.extend_from_slice(&0u32.to_le_bytes());
-        fs::write(lnk_path, out).expect("write test lnk");
     }
 
     #[test]
@@ -889,7 +846,7 @@ mod tests {
         // 指向 depth3_client 且与 scan_root 重叠的 -workdir 快捷方式
         let shortcut_dir = root.path().join("Shortcuts");
         fs::create_dir_all(&shortcut_dir).expect("shortcut dir");
-        write_synthetic_unicode_lnk(
+        write_test_shortcut_lnk(
             &shortcut_dir.join("ClientA.lnk"),
             &depth3_exe,
             &depth3_client,

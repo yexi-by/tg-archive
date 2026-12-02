@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::db::Store;
 use crate::discovery::{AcquireOptions, ProcessGuard, resolve_roaming_appdata_dir};
-use crate::error::{AppError, AppResult, sanitize_error_message};
+use crate::error::{AppError, AppResult};
 use crate::formatter::{
     AttachmentStatus, BundleAttachment, BundleConfig, BundleDialogData, BundleMessage,
     DialogBundleLayout, ExportBundleWriter, SpeakerInfo, sanitize_media_filename,
@@ -274,7 +274,7 @@ async fn unlock_all_tdata_batches(
             load_tdata_sessions(
                 &client_id,
                 &tdata_path,
-                passcode.as_deref().map(String::as_str),
+                passcode.as_deref(),
             )
         });
 
@@ -328,7 +328,11 @@ async fn export_batch_with_unlock_hook(
     }
 
     let started_at = now_unix_ts();
-    let run_id = format!("run_{started_at}_{:08x}", rand::random::<u32>());
+    let run_suffix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let run_id = format!("run_{started_at}_{run_suffix:08x}");
 
     let PlannedExportBatches {
         total_dialogs,
@@ -408,7 +412,7 @@ async fn export_batch_with_unlock_hook(
                 return Err(err);
             }
             Err(err) => {
-                let err_msg = sanitize_error_message(&err.to_string());
+                let err_msg = err.to_string();
                 state.errors.push(err_msg.clone());
                 for acc_batch in &client_batch.accounts {
                     for &peer_id in &acc_batch.peer_ids {
@@ -474,7 +478,7 @@ async fn export_batch_with_unlock_hook(
                     break;
                 }
                 Err(err) => {
-                    let err_msg = sanitize_error_message(&err.to_string());
+                    let err_msg = err.to_string();
                     state.errors.push(err_msg.clone());
                     for &peer_id in &acc_batch.peer_ids {
                         let dialog =
@@ -525,7 +529,7 @@ async fn export_batch_with_unlock_hook(
                 break;
             }
             if let Err(err) = res {
-                let err_msg = sanitize_error_message(&err.to_string());
+                let err_msg = err.to_string();
                 state.errors.push(err_msg.clone());
                 writer.record_run_error(&err_msg);
                 let already_accounted = (state.exported_dialogs + state.failed_dialogs)
@@ -550,7 +554,7 @@ async fn export_batch_with_unlock_hook(
             }
         }
 
-        let relaunched = lease.release().await.unwrap_or(false);
+        let relaunched = lease.release().unwrap_or(false);
         sink.emit(ExportProgressEvent::ClientRestored {
             client_id: client_batch.client.id,
             relaunched,
@@ -685,7 +689,7 @@ async fn export_account_dialogs(
         let layout = match writer.allocate_dialog_layout(slot, &dialog_meta) {
             Ok(l) => l,
             Err(err) => {
-                let err_msg = sanitize_error_message(&err.to_string());
+                let err_msg = err.to_string();
                 state.failed_dialogs += 1;
                 account_failed += 1;
                 state.errors.push(err_msg.clone());
@@ -731,7 +735,7 @@ async fn export_account_dialogs(
             }
             Err(AppError::Cancelled) => return Err(AppError::Cancelled),
             Err(err) => {
-                let err_msg = sanitize_error_message(&err.to_string());
+                let err_msg = err.to_string();
                 state.failed_dialogs += 1;
                 account_failed += 1;
                 state.errors.push(err_msg.clone());

@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::db::{CachedDialogRecord, Store};
 use crate::discovery::{AcquireOptions, ProcessGuard, resolve_roaming_appdata_dir};
-use crate::error::{AppError, AppResult, sanitize_error_message};
+use crate::error::{AppError, AppResult};
 use crate::models::{
     AccountSlot, ChatType, ClientWithAccounts, DialogItem, SyncDialogsRequest, SyncProgressEvent,
 };
@@ -668,7 +668,7 @@ pub async fn sync_client_active_dialogs(
     let sessions = load_tdata_sessions(
         &client.id,
         Path::new(&client.tdata_path),
-        passcode.as_deref().map(String::as_str),
+        passcode.as_deref(),
     )?;
 
     let target_sessions: Vec<_> = if req.account_ids.is_empty() {
@@ -721,13 +721,13 @@ pub async fn sync_client_active_dialogs(
     }
     .await;
 
-    let release_res = lease.release().await;
+    let release_res = lease.release();
     match sync_result {
         Ok(all_dialogs) => {
             if let Err(err) = release_res {
                 sink.emit(SyncProgressEvent::Failed {
                     client_id: client.id.clone(),
-                    error: sanitize_error_message(&err.to_string()),
+                    error: err.to_string(),
                 });
                 return Err(err);
             }
@@ -741,7 +741,7 @@ pub async fn sync_client_active_dialogs(
             let _ = release_res;
             sink.emit(SyncProgressEvent::Failed {
                 client_id: client.id.clone(),
-                error: sanitize_error_message(&err.to_string()),
+                error: err.to_string(),
             });
             Err(err)
         }

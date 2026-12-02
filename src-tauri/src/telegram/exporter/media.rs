@@ -10,7 +10,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-use crate::error::{AppError, AppResult, sanitize_error_message};
+use crate::error::{AppError, AppResult};
 use crate::models::MediaPolicy;
 
 use super::super::client_factory::run_cancellable;
@@ -329,7 +329,7 @@ impl MediaDownloadDriver for LiveMediaDownloader {
         self.client
             .download_media(media, part_path)
             .await
-            .map_err(|e| sanitize_error_message(&e.to_string()))
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -396,7 +396,7 @@ where
                         }
                         break Err(msg);
                     }
-                    Err(other) => break Err(sanitize_error_message(&other.to_string())),
+                    Err(other) => break Err(other.to_string()),
                 }
             };
 
@@ -409,7 +409,7 @@ where
                         Ok(()) => Ok(job.rel_path),
                         Err(e) => {
                             let _ = tokio::fs::remove_file(&part_path).await;
-                            Err(format!("download_failed: {}", sanitize_error_message(&e.to_string())))
+                            Err(format!("download_failed: {e}"))
                         }
                     }
                 }

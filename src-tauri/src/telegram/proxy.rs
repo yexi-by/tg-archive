@@ -1,91 +1,43 @@
-use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::PathBuf;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use rand::Rng as _;
-use rand::distr::Alphanumeric;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
-use zeroize::Zeroizing;
+use url::Url;
 
-use crate::error::{AppError, AppResult, sanitize_error_message};
+use crate::error::{AppError, AppResult};
 use crate::models::{ProxyConfig, ProxyMode};
 
-const TELEGRAM_PAC_PROBE_URL: &str = "https://149.154.167.50:443";
-const PAC_RESOLUTION_TIMEOUT: Duration = Duration::from_millis(500);
-const RELAY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_CONNECT_RESPONSE_BYTES: usize = 16 * 1024;
-const RELAY_CREDENTIAL_LEN: usize = 24;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct RawSystemProxySettings {
-    pub proxy_enable: bool,
-    pub proxy_server: Option<String>,
-    pub proxy_override: Option<String>,
-    pub auto_config_url: Option<String>,
-    pub auto_detect: bool,
-}
-
-pub trait SystemProxyReader: Send + Sync {
-    fn read_wininet_registry(&self) -> AppResult<Option<RawSystemProxySettings>>;
-    fn read_winhttp_ie_config(&self) -> AppResult<Option<RawSystemProxySettings>>;
-    fn read_env_proxy(&self) -> Option<String>;
-
-    /// 有界超时、非阻塞的 PAC 规则查询。
-    /// 返回类似 `"PROXY 127.0.0.1:7890; DIRECT"` 的原始 PAC 指令串或 `None`。
-    fn resolve_pac_directive(
-        &self,
-        auto_config_url: Option<&str>,
-        auto_detect: bool,
-        target_url: &str,
-    ) -> AppResult<Option<String>>;
-}
-
-#[derive(Clone, PartialEq, Eq)]
+/// 解析后的代理目标端点。
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProxyEndpoint {
+    Direct,
     Socks5 {
         host: String,
         port: u16,
         username: Option<String>,
-        password: Option<Zeroizing<String>>,
+        password: Option<String>,
     },
     HttpConnect {
         host: String,
         port: u16,
         username: Option<String>,
-        password: Option<Zeroizing<String>>,
+        password: Option<String>,
     },
 }
 
 impl ProxyEndpoint {
-    pub fn host(&self) -> &str {
+    pub fn display_label(&self) -> String {
         match self {
-            Self::Socks5 { host, .. } | Self::HttpConnect { host, .. } => host,
-        }
-    }
-
-    pub fn port(&self) -> u16 {
-        match self {
-            Self::Socks5 { port, .. } | Self::HttpConnect { port, .. } => *port,
-        }
-    }
-
-    pub fn host_port(&self) -> String {
-        format_host_port(self.host(), self.port())
-    }
-
-    /// 不含任何认证凭据的安全展示标签，可直接用于日志、界面提示与错误信息。
-    pub fn redacted_label(&self) -> String {
-        match self {
-            Self::Socks5 { host, port, .. } => {
-                format!("socks5://{}", format_host_port(host, *port))
-            }
+            Self::Direct => "direct".to_string(),
+            Self::Socks5 { host, port, .. } => format!("socks5://{}", format_host_port(host, *port)),
             Self::HttpConnect { host, port, .. } => {
                 format!("http://{}", format_host_port(host, *port))
             }
@@ -100,65 +52,28 @@ impl ProxyEndpoint {
             password,
         } = self
         else {
-            return Err(AppError::ProxyConfig(
-                "内部错误：期望 SOCKS5 代理端点".to_string(),
-            ));
+            return Err(AppError::ProxyConfig("内部错误：期望 SOCKS5 代理端点".to_string()));
         };
-        let authority = format_host_port(host, *port);
-        match (username, password) {
-            (Some(user), Some(pass)) if !user.is_empty() => Ok(format!(
-                "socks5://{}:{}@{authority}",
-                encode_userinfo_component(user),
-                encode_userinfo_component(pass)
-            )),
-            (Some(user), None) if !user.is_empty() => Ok(format!(
-                "socks5://{}@{authority}",
-                encode_userinfo_component(user)
-            )),
-            (_, Some(_)) => Err(AppError::ProxyConfig(
-                "SOCKS5 代理在设置密码时必须提供非空用户名".to_string(),
-            )),
-            _ => Ok(format!("socks5://{authority}")),
+
+        let mut url = Url::parse(&format!("socks5://{}", format_host_port(host, *port)))
+            .map_err(|e| AppError::ProxyConfig(format!("构造 SOCKS5 代理地址失败: {e}")))?;
+        if let Some(user) = username {
+            url.set_username(user)
+                .map_err(|_| AppError::ProxyConfig("设置 SOCKS5 用户名失败".to_string()))?;
         }
+        if let Some(pass) = password {
+            url.set_password(Some(pass))
+                .map_err(|_| AppError::ProxyConfig("设置 SOCKS5 密码失败".to_string()))?;
+        }
+        Ok(url.to_string())
     }
 }
 
-impl fmt::Debug for ProxyEndpoint {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Socks5 {
-                host,
-                port,
-                username,
-                password,
-            } => f
-                .debug_struct("Socks5")
-                .field("host", host)
-                .field("port", port)
-                .field("has_auth", &(username.is_some() || password.is_some()))
-                .finish(),
-            Self::HttpConnect {
-                host,
-                port,
-                username,
-                password,
-            } => f
-                .debug_struct("HttpConnect")
-                .field("host", host)
-                .field("port", port)
-                .field("has_auth", &(username.is_some() || password.is_some()))
-                .finish(),
-        }
-    }
-}
-
-/// 持有进程内带鉴权本地 SOCKS5-to-HTTP-CONNECT 中继的 RAII 守卫。
-///
-/// 释放时会自动取消所有活跃隧道连接并终止监听循环。
+/// 持有本地回环 SOCKS5-to-HTTP-CONNECT 中继的 RAII 守卫，释放时自动终止监听循环。
 pub struct LoopbackTunnelGuard {
     local_addr: SocketAddr,
     cancel: CancellationToken,
-    accept_abort: tokio::task::AbortHandle,
+    accept_task: JoinHandle<()>,
     last_error: Arc<Mutex<Option<String>>>,
 }
 
@@ -170,1462 +85,214 @@ impl LoopbackTunnelGuard {
     pub fn last_error(&self) -> Option<String> {
         self.last_error
             .lock()
-            .ok()
-            .and_then(|guard| guard.clone())
-    }
-}
-
-impl fmt::Debug for LoopbackTunnelGuard {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LoopbackTunnelGuard")
-            .field("local_addr", &self.local_addr)
-            .field("cancelled", &self.cancel.is_cancelled())
-            .finish()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 }
 
 impl Drop for LoopbackTunnelGuard {
     fn drop(&mut self) {
         self.cancel.cancel();
-        self.accept_abort.abort();
+        self.accept_task.abort();
     }
 }
 
+/// 解析并激活后的连接代理结果，可直接传递给 `grammers_mtsender::ConnectionParams`。
 pub struct ResolvedProxy {
-    /// 仅传递给 `grammers_mtsender::ConnectionParams::proxy_url`，严禁记录到日志。
     pub proxy_url: Option<String>,
-    pub relay_guard: Option<LoopbackTunnelGuard>,
-    /// 不含凭据的脱敏诊断标签。
     pub effective_label: String,
+    pub relay_guard: Option<LoopbackTunnelGuard>,
 }
 
-impl fmt::Debug for ResolvedProxy {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ResolvedProxy")
-            .field("has_proxy_url", &self.proxy_url.is_some())
-            .field("has_relay_guard", &self.relay_guard.is_some())
-            .field("effective_label", &self.effective_label)
-            .finish()
-    }
-}
-
-#[derive(Debug, Default)]
-pub struct WindowsSystemProxyReader;
-
-impl SystemProxyReader for WindowsSystemProxyReader {
-    fn read_wininet_registry(&self) -> AppResult<Option<RawSystemProxySettings>> {
-        read_wininet_registry_impl()
-    }
-
-    fn read_winhttp_ie_config(&self) -> AppResult<Option<RawSystemProxySettings>> {
-        read_winhttp_ie_config_impl()
-    }
-
-    fn read_env_proxy(&self) -> Option<String> {
-        read_env_proxy_impl()
-    }
-
-    fn resolve_pac_directive(
-        &self,
-        auto_config_url: Option<&str>,
-        auto_detect: bool,
-        target_url: &str,
-    ) -> AppResult<Option<String>> {
-        if let Some(url) = auto_config_url
-            && let Some(path) = parse_file_url_to_path(url)
-            && let Ok(script) = std::fs::read_to_string(&path)
-            && let Some(directive) = extract_simple_pac_directives(&script)
-        {
-            return Ok(Some(directive));
-        }
-        resolve_winhttp_pac_impl(auto_config_url, auto_detect, target_url)
-    }
-}
-
+/// 根据客户端配置解析有效代理；若上游为 HTTP CONNECT，则自动启动本地回环转发。
 pub async fn resolve_proxy(
     config: &ProxyConfig,
-    cancel: &CancellationToken,
-) -> AppResult<ResolvedProxy> {
-    let reader: Arc<dyn SystemProxyReader> = Arc::new(WindowsSystemProxyReader);
-    resolve_proxy_with_reader(config, reader, cancel).await
-}
-
-pub async fn resolve_proxy_with_reader(
-    config: &ProxyConfig,
-    reader: Arc<dyn SystemProxyReader>,
     cancel: &CancellationToken,
 ) -> AppResult<ResolvedProxy> {
     if cancel.is_cancelled() {
         return Err(AppError::Cancelled);
     }
 
-    match config.mode {
-        ProxyMode::Direct => Ok(ResolvedProxy {
-            proxy_url: None,
-            relay_guard: None,
-            effective_label: "direct".to_string(),
-        }),
+    let endpoint = match config.mode {
+        ProxyMode::Direct => ProxyEndpoint::Direct,
         ProxyMode::Custom => {
-            let raw_url = config
+            let raw = config
                 .custom_url
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    AppError::ProxyConfig("自定义代理地址不能为空".to_string())
-                })?;
-            let endpoint = parse_proxy_url(raw_url)?;
-            activate_endpoint(endpoint, cancel).await
+                .ok_or_else(|| AppError::ProxyConfig("自定义代理地址不能为空".to_string()))?;
+            parse_proxy_url(raw)?
         }
-        ProxyMode::System => {
-            let endpoint = resolve_system_endpoint(reader, cancel).await?;
-            match endpoint {
-                Some(ep) => activate_endpoint(ep, cancel).await,
-                None => Ok(ResolvedProxy {
-                    proxy_url: None,
-                    relay_guard: None,
-                    effective_label: "direct".to_string(),
-                }),
-            }
-        }
-    }
-}
-
-async fn resolve_system_endpoint(
-    reader: Arc<dyn SystemProxyReader>,
-    cancel: &CancellationToken,
-) -> AppResult<Option<ProxyEndpoint>> {
-    let wininet = reader.read_wininet_registry()?;
-    let winhttp = match &wininet {
-        None => reader.read_winhttp_ie_config()?,
-        Some(inet) if !inet.proxy_enable && inet.auto_config_url.is_none() => {
-            reader.read_winhttp_ie_config()?
-        }
-        _ => None,
+        ProxyMode::System => resolve_system_proxy(),
     };
 
-    let merged = merge_system_settings(wininet, winhttp);
-
-    if let Some(settings) = merged {
-        if settings.proxy_enable
-            && let Some(server) = settings
-                .proxy_server
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        {
-            if should_bypass_proxy(settings.proxy_override.as_deref()) {
-                return Ok(None);
-            }
-            return parse_windows_proxy_server(server).map(Some);
-        }
-
-        if settings.auto_config_url.is_some() || settings.auto_detect {
-            let auto_url = settings.auto_config_url.clone();
-            let auto_detect = settings.auto_detect;
-            let reader_clone = Arc::clone(&reader);
-
-            let mut pac_task = tokio::task::spawn_blocking(move || {
-                reader_clone.resolve_pac_directive(
-                    auto_url.as_deref(),
-                    auto_detect,
-                    TELEGRAM_PAC_PROBE_URL,
-                )
-            });
-
-            let pac_res = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Err(AppError::Cancelled),
-                res = tokio::time::timeout(PAC_RESOLUTION_TIMEOUT, &mut pac_task) => res,
-            };
-
-            if let Ok(Ok(Ok(Some(directive)))) = pac_res
-                && let Some(ep) = parse_pac_directive(&directive)?
-            {
-                return Ok(Some(ep));
-            }
-        }
-    }
-
-    if let Some(env_raw) = reader.read_env_proxy() {
-        let trimmed = env_raw.trim();
-        if !trimmed.is_empty() {
-            return parse_proxy_url(trimmed).map(Some);
-        }
-    }
-
-    Ok(None)
-}
-
-fn merge_system_settings(
-    wininet: Option<RawSystemProxySettings>,
-    winhttp: Option<RawSystemProxySettings>,
-) -> Option<RawSystemProxySettings> {
-    match (wininet, winhttp) {
-        (None, None) => None,
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (Some(mut a), Some(b)) => {
-            if !a.proxy_enable && b.proxy_enable {
-                a.proxy_enable = true;
-                if a.proxy_server.is_none() {
-                    a.proxy_server = b.proxy_server;
-                }
-                if a.proxy_override.is_none() {
-                    a.proxy_override = b.proxy_override;
-                }
-            }
-            if a.auto_config_url.is_none() {
-                a.auto_config_url = b.auto_config_url;
-            }
-            a.auto_detect = a.auto_detect || b.auto_detect;
-            Some(a)
-        }
-    }
+    activate_endpoint(endpoint, cancel).await
 }
 
 async fn activate_endpoint(
     endpoint: ProxyEndpoint,
     cancel: &CancellationToken,
 ) -> AppResult<ResolvedProxy> {
-    if cancel.is_cancelled() {
-        return Err(AppError::Cancelled);
-    }
-
-    let effective_label = endpoint.redacted_label();
+    let effective_label = endpoint.display_label();
     match endpoint {
-        ProxyEndpoint::Socks5 { .. } => {
-            let proxy_url = endpoint.to_socks5_url()?;
-            Ok(ResolvedProxy {
-                proxy_url: Some(proxy_url),
-                relay_guard: None,
-                effective_label,
-            })
-        }
+        ProxyEndpoint::Direct => Ok(ResolvedProxy {
+            proxy_url: None,
+            effective_label,
+            relay_guard: None,
+        }),
+        ProxyEndpoint::Socks5 { .. } => Ok(ResolvedProxy {
+            proxy_url: Some(endpoint.to_socks5_url()?),
+            effective_label,
+            relay_guard: None,
+        }),
         ProxyEndpoint::HttpConnect {
             host,
             port,
             username,
             password,
         } => {
-            let (relay_url, guard) =
-                start_loopback_http_connect_relay(host, port, username, password, cancel).await?;
+            let guard =
+                start_loopback_http_relay(host, port, username, password, cancel.child_token())
+                    .await?;
+            let local_url = format!("socks5://127.0.0.1:{}", guard.local_addr().port());
             Ok(ResolvedProxy {
-                proxy_url: Some(relay_url),
-                relay_guard: Some(guard),
+                proxy_url: Some(local_url),
                 effective_label,
+                relay_guard: Some(guard),
             })
         }
     }
 }
 
-/// 评估 Windows `ProxyOverride` 绕过规则对 Telegram 公网数据中心的影响。
-///
-/// 本地/内网模式（`<local>`、`localhost`、`127.*`、`10.*`、`192.168.*`、`172.16-31.*`）
-/// 会被忽略，因为 Telegram MTProto 数据中心均位于公网 IP。
-pub fn should_bypass_proxy(proxy_override: Option<&str>) -> bool {
-    let Some(raw) = proxy_override else {
-        return false;
-    };
-
-    for entry in raw.split([';', ',', ' ', '\t']).map(str::trim) {
-        if entry.is_empty() {
-            continue;
-        }
-        let lower = entry.to_ascii_lowercase();
-        if lower == "*" {
-            return true;
-        }
-        if lower == "<local>"
-            || lower == "localhost"
-            || lower.starts_with("127.")
-            || lower.starts_with("10.")
-            || lower.starts_with("192.168.")
-            || is_rfc1918_172_pattern(&lower)
-            || lower.starts_with("[::1]")
-            || lower == "::1"
-        {
-            continue;
-        }
-        if wildcard_match(&lower, "149.154.167.50") || wildcard_match(&lower, "91.108.56.100") {
-            return true;
-        }
-    }
-    false
-}
-
-fn is_rfc1918_172_pattern(pattern: &str) -> bool {
-    if let Some(rest) = pattern.strip_prefix("172.")
-        && let Some((second, _)) = rest.split_once('.')
-        && let Ok(octet) = second.parse::<u8>()
-    {
-        return (16..=31).contains(&octet);
-    }
-    false
-}
-
-fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let (mut star_pi, mut star_ti) = (None, 0usize);
-
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star_pi = Some(pi);
-            star_ti = ti;
-            pi += 1;
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_ti += 1;
-            ti = star_ti;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
-}
-
-/// 解析 Windows `ProxyServer` 注册表字符串（支持 `host:port`、`[::1]:port`、`http=...;https=...;socks=...` 或标准 URL）。
-pub fn parse_windows_proxy_server(raw: &str) -> AppResult<ProxyEndpoint> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(AppError::ProxyConfig(
-            "系统代理配置 ProxyServer 为空".to_string(),
-        ));
-    }
-
-    let is_protocol_map = match (trimmed.find("://"), trimmed.find('=')) {
-        (Some(scheme_idx), Some(eq_idx)) => eq_idx < scheme_idx,
-        (None, Some(_)) => true,
-        _ => false,
-    };
-
-    if !is_protocol_map {
-        return parse_proxy_url(trimmed);
-    }
-
-    let mut socks5_candidate: Option<&str> = None;
-    let mut socks_candidate: Option<&str> = None;
-    let mut https_candidate: Option<&str> = None;
-    let mut http_candidate: Option<&str> = None;
-
-    for part in trimmed.split(';') {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
-        }
-        let Some((key_raw, val_raw)) = part.split_once('=') else {
-            continue;
-        };
-        let key = key_raw.trim().to_ascii_lowercase();
-        let val = val_raw.trim();
-        if val.is_empty() {
-            continue;
-        }
-        match key.as_str() {
-            "socks5" if socks5_candidate.is_none() => socks5_candidate = Some(val),
-            "socks" if socks_candidate.is_none() => socks_candidate = Some(val),
-            "https" if https_candidate.is_none() => https_candidate = Some(val),
-            "http" if http_candidate.is_none() => http_candidate = Some(val),
-            _ => {}
-        }
-    }
-
-    let chosen = socks5_candidate
-        .map(|v| ("socks5", v))
-        .or_else(|| socks_candidate.map(|v| ("socks", v)))
-        .or_else(|| https_candidate.map(|v| ("https", v)))
-        .or_else(|| http_candidate.map(|v| ("http", v)));
-
-    let Some((proto, val)) = chosen else {
-        return Err(AppError::ProxyConfig(
-            "系统代理配置 ProxyServer 中未包含受支持的代理条目".to_string(),
-        ));
-    };
-
-    if val.contains("://") {
-        parse_proxy_url(val)
-    } else {
-        let (host, port) = parse_host_port(val)?;
-        match proto {
-            "socks5" | "socks" => Ok(ProxyEndpoint::Socks5 {
-                host,
-                port,
-                username: None,
-                password: None,
-            }),
-            _ => Ok(ProxyEndpoint::HttpConnect {
-                host,
-                port,
-                username: None,
-                password: None,
-            }),
-        }
-    }
-}
-
-/// 解析自定义代理或环境变量中的代理 URL。
-///
-/// `http://`、`https://` 以及裸 `host:port` 均映射为 `ProxyEndpoint::HttpConnect`，
-/// 由进程内带鉴权的 SOCKS5-to-HTTP-CONNECT 中继转发；`socks5://` 与 `socks://` 映射为 `ProxyEndpoint::Socks5`。
+/// 解析自定义或环境变量代理 URL（支持 `socks5://`、`socks://`、`http://`、`https://` 及裸 `host:port`）。
 pub fn parse_proxy_url(raw: &str) -> AppResult<ProxyEndpoint> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(AppError::ProxyConfig("代理地址不能为空".to_string()));
     }
-    if trimmed.contains(['\r', '\n', '\0']) {
-        return Err(AppError::ProxyConfig(
-            "代理地址包含非法控制字符".to_string(),
-        ));
-    }
 
-    let Some((scheme_raw, rest)) = trimmed.split_once("://") else {
-        if trimmed.contains('/') || trimmed.contains('?') || trimmed.contains('#') {
-            return Err(AppError::ProxyConfig(
-                "代理地址格式无效：不应包含路径或查询参数".to_string(),
-            ));
-        }
-        let (host, port) = parse_host_port(trimmed)?;
-        return Ok(ProxyEndpoint::HttpConnect {
-            host,
-            port,
-            username: None,
-            password: None,
-        });
+    let normalized = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
     };
 
-    let scheme = scheme_raw.trim().to_ascii_lowercase();
-    enum SchemeKind {
-        Socks5,
-        HttpConnect,
-    }
-    let kind = match scheme.as_str() {
-        "socks5" | "socks" => SchemeKind::Socks5,
-        "http" | "https" => SchemeKind::HttpConnect,
-        "socks4" | "socks4a" => {
-            return Err(AppError::ProxyConfig(
-                "不支持 SOCKS4/SOCKS4a 代理，请使用 socks5:// 或 http://".to_string(),
-            ));
-        }
-        _ => {
-            let is_safe_scheme_token = !scheme.is_empty()
-                && scheme.len() <= 16
-                && scheme
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
-            if is_safe_scheme_token {
-                return Err(AppError::ProxyConfig(format!(
-                    "不支持的代理协议 '{scheme}'，请使用 socks5://、http:// 或 https://"
-                )));
-            }
-            return Err(AppError::ProxyConfig(
-                "不支持的代理协议，请使用 socks5://、http:// 或 https://".to_string(),
-            ));
-        }
+    let parsed = Url::parse(&normalized)
+        .map_err(|e| AppError::ProxyConfig(format!("代理地址格式无效: {e}")))?;
+
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| AppError::ProxyConfig("代理地址缺少主机名".to_string()))?
+        .trim_matches(['[', ']'])
+        .to_string();
+    let port = parsed
+        .port()
+        .filter(|&p| p > 0)
+        .ok_or_else(|| AppError::ProxyConfig("代理地址必须包含有效端口（1-65535）".to_string()))?;
+
+    let username = if parsed.username().is_empty() {
+        None
+    } else {
+        Some(parsed.username().to_string())
     };
+    let password = parsed.password().map(ToString::to_string);
 
-    if rest.contains(['?', '#']) {
-        return Err(AppError::ProxyConfig(
-            "代理地址不能包含查询参数（?）或锚点（#）".to_string(),
-        ));
-    }
-
-    let authority_raw = match rest.find('/') {
-        Some(slash_idx) => {
-            let path = &rest[slash_idx..];
-            if path != "/" {
-                return Err(AppError::ProxyConfig(
-                    "代理地址不能包含非空路径片段".to_string(),
-                ));
-            }
-            &rest[..slash_idx]
-        }
-        None => rest,
-    };
-
-    if authority_raw.is_empty() {
-        return Err(AppError::ProxyConfig(
-            "代理地址缺少主机名".to_string(),
-        ));
-    }
-
-    let (username, password, host_port_raw) = match authority_raw.rsplit_once('@') {
-        Some((userinfo, hp)) => {
-            let (raw_user, raw_pass) = match userinfo.split_once(':') {
-                Some((u, p)) => (u, Some(p)),
-                None => (userinfo, None),
-            };
-            let decoded_user = percent_decode_strict(raw_user)?;
-            let decoded_pass = match raw_pass {
-                Some(p) => Some(Zeroizing::new(percent_decode_strict(p)?)),
-                None => None,
-            };
-            if decoded_user.contains(['\r', '\n', '\0'])
-                || decoded_pass
-                    .as_ref()
-                    .is_some_and(|p| p.contains(['\r', '\n', '\0']))
-            {
-                return Err(AppError::ProxyConfig(
-                    "代理用户名或密码包含非法控制字符".to_string(),
-                ));
-            }
-            if matches!(kind, SchemeKind::Socks5) && decoded_user.is_empty() && decoded_pass.is_some()
-            {
-                return Err(AppError::ProxyConfig(
-                    "SOCKS5 代理在设置密码时必须提供非空用户名".to_string(),
-                ));
-            }
-            let user_opt = if decoded_pass.is_some() || !decoded_user.is_empty() {
-                Some(decoded_user)
-            } else {
-                None
-            };
-            (user_opt, decoded_pass, hp)
-        }
-        None => (None, None, authority_raw),
-    };
-
-    let (host, port) = parse_host_port(host_port_raw)?;
-    Ok(match kind {
-        SchemeKind::Socks5 => ProxyEndpoint::Socks5 {
+    match parsed.scheme().to_ascii_lowercase().as_str() {
+        "socks5" | "socks5h" | "socks" => Ok(ProxyEndpoint::Socks5 {
             host,
             port,
             username,
             password,
-        },
-        SchemeKind::HttpConnect => ProxyEndpoint::HttpConnect {
+        }),
+        "http" | "https" => Ok(ProxyEndpoint::HttpConnect {
             host,
             port,
             username,
             password,
-        },
-    })
+        }),
+        other => Err(AppError::ProxyConfig(format!(
+            "不支持的代理协议 '{other}'，请使用 socks5:// 或 http://"
+        ))),
+    }
 }
 
-fn parse_host_port(raw: &str) -> AppResult<(String, u16)> {
+/// 解析 Windows 注册表 `ProxyServer` 字符串（支持 `host:port` 或 `http=...;https=...;socks=...`）。
+pub fn parse_windows_proxy_server(raw: &str) -> AppResult<ProxyEndpoint> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(AppError::ProxyConfig(
-            "代理主机与端口不能为空".to_string(),
-        ));
+        return Err(AppError::ProxyConfig("系统代理 ProxyServer 为空".to_string()));
     }
 
-    if let Some(after_open) = trimmed.strip_prefix('[') {
-        let Some((ipv6_raw, rest)) = after_open.split_once(']') else {
-            return Err(AppError::ProxyConfig(
-                "IPv6 代理地址格式错误：缺少右括号 ']'".to_string(),
-            ));
-        };
-        let port_str = rest.strip_prefix(':').ok_or_else(|| {
-            AppError::ProxyConfig("代理地址必须指定端口（:port）".to_string())
-        })?;
-        let ipv6_addr: Ipv6Addr = ipv6_raw.parse().map_err(|_| {
-            AppError::ProxyConfig("代理配置中的 IPv6 地址无效".to_string())
-        })?;
-        let port = parse_nonzero_port(port_str)?;
-        return Ok((ipv6_addr.to_string(), port));
+    if !trimmed.contains('=') {
+        return parse_proxy_url(trimmed);
     }
 
-    let Some((host_raw, port_str)) = trimmed.rsplit_once(':') else {
-        return Err(AppError::ProxyConfig(
-            "代理地址必须包含端口（:port）".to_string(),
-        ));
-    };
+    let mut socks = None;
+    let mut https = None;
+    let mut http = None;
 
-    let host = host_raw.trim();
-    if host.is_empty()
-        || host.contains(':')
-        || host.contains('=')
-        || host.contains(char::is_whitespace)
-        || host.contains(['/', '\\', '@', '\r', '\n', '\0'])
-    {
-        return Err(AppError::ProxyConfig(
-            "代理配置中的主机名无效".to_string(),
-        ));
-    }
-
-    let port = parse_nonzero_port(port_str)?;
-    Ok((host.to_string(), port))
-}
-
-fn parse_nonzero_port(raw: &str) -> AppResult<u16> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(AppError::ProxyConfig(
-            "代理端口必须是 1 到 65535 之间的有效整数".to_string(),
-        ));
-    }
-    let port: u16 = trimmed.parse().map_err(|_| {
-        AppError::ProxyConfig(
-            "代理端口必须是 1 到 65535 之间的有效整数".to_string(),
-        )
-    })?;
-    if port == 0 {
-        return Err(AppError::ProxyConfig(
-            "代理端口不能为 0".to_string(),
-        ));
-    }
-    Ok(port)
-}
-
-fn percent_decode_strict(input: &str) -> AppResult<String> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err(AppError::ProxyConfig(
-                    "代理认证凭据中的百分号转义格式无效".to_string(),
-                ));
-            }
-            let hi = hex_nibble(bytes[i + 1]).ok_or_else(|| {
-                AppError::ProxyConfig(
-                    "代理认证凭据中的百分号转义格式无效".to_string(),
-                )
-            })?;
-            let lo = hex_nibble(bytes[i + 2]).ok_or_else(|| {
-                AppError::ProxyConfig(
-                    "代理认证凭据中的百分号转义格式无效".to_string(),
-                )
-            })?;
-            out.push((hi << 4) | lo);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).map_err(|_| {
-        AppError::ProxyConfig("代理认证凭据必须是有效的 UTF-8 文本".to_string())
-    })
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn encode_userinfo_component(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for byte in raw.as_bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            out.push(*byte as char);
-        } else {
-            use std::fmt::Write as _;
-            let _ = write!(out, "%{byte:02X}");
-        }
-    }
-    out
-}
-
-fn format_host_port(host: &str, port: u16) -> String {
-    if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    }
-}
-
-/// 解析 WinHTTP / PAC `FindProxyForURL` 返回的代理指令链（例如 `"SOCKS5 127.0.0.1:7891; PROXY 127.0.0.1:7890; DIRECT"`）。
-pub fn parse_pac_directive(directive: &str) -> AppResult<Option<ProxyEndpoint>> {
-    for clause in directive.split(';') {
-        let clause = clause.trim();
-        if clause.is_empty() {
-            continue;
-        }
-        let mut parts = clause.split_whitespace();
-        let Some(kind) = parts.next() else {
+    for part in trimmed.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        let Some((scheme, addr)) = part.split_once('=') else {
             continue;
         };
-        let kind_upper = kind.to_ascii_uppercase();
-        if kind_upper == "DIRECT" {
-            return Ok(None);
-        }
-        let Some(addr) = parts.next() else {
-            if clause.contains('=')
-                && let Ok(ep) = parse_windows_proxy_server(clause)
-            {
-                return Ok(Some(ep));
-            }
+        let addr = addr.trim();
+        if addr.is_empty() {
             continue;
-        };
-        match kind_upper.as_str() {
-            "SOCKS5" | "SOCKS" => {
-                if addr.contains('=') {
-                    if let Ok(ep) = parse_windows_proxy_server(addr) {
-                        return Ok(Some(ep));
-                    }
-                } else if let Ok((host, port)) = parse_host_port(addr) {
-                    return Ok(Some(ProxyEndpoint::Socks5 {
-                        host,
-                        port,
-                        username: None,
-                        password: None,
-                    }));
-                }
-            }
-            "PROXY" | "HTTP" | "HTTPS" => {
-                if addr.contains('=') {
-                    if let Ok(ep) = parse_windows_proxy_server(addr) {
-                        return Ok(Some(ep));
-                    }
-                } else if let Ok((host, port)) = parse_host_port(addr) {
-                    return Ok(Some(ProxyEndpoint::HttpConnect {
-                        host,
-                        port,
-                        username: None,
-                        password: None,
-                    }));
-                }
-            }
+        }
+        match scheme.trim().to_ascii_lowercase().as_str() {
+            "socks" | "socks5" => socks = Some(addr),
+            "https" => https = Some(addr),
+            "http" => http = Some(addr),
             _ => {}
         }
     }
-    Ok(None)
-}
 
-/// 纯 Rust 轻量解析器：从简单 `file://` PAC 脚本中提取带引号的 `PROXY`/`SOCKS5`/`SOCKS`/`DIRECT` 指令串。
-pub fn extract_simple_pac_directives(script_body: &str) -> Option<String> {
-    let cleaned = strip_js_comments(script_body);
-    let mut quoted_literals = Vec::new();
-    let bytes = cleaned.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let quote = bytes[i];
-        if quote == b'"' || quote == b'\'' {
-            let start = i + 1;
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == quote {
-                    let literal = cleaned[start..i].trim();
-                    if !literal.is_empty() {
-                        quoted_literals.push(literal.to_string());
-                    }
-                    break;
-                }
-                i += 1;
-            }
-        }
-        i += 1;
+    if let Some(addr) = socks {
+        let with_scheme = if addr.contains("://") {
+            addr.to_string()
+        } else {
+            format!("socks5://{addr}")
+        };
+        return parse_proxy_url(&with_scheme);
+    }
+    if let Some(addr) = https.or(http) {
+        return parse_proxy_url(addr);
     }
 
-    for literal in quoted_literals {
-        let upper = literal.to_ascii_uppercase();
-        if upper.contains("PROXY ") || upper.contains("SOCKS5 ") || upper.contains("SOCKS ") {
-            return Some(literal);
-        }
-    }
-    None
-}
-
-fn strip_js_comments(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let chars: Vec<char> = input.chars().collect();
-    let mut i = 0;
-    let mut in_quote: Option<char> = None;
-
-    while i < chars.len() {
-        let c = chars[i];
-        if let Some(q) = in_quote {
-            out.push(c);
-            if c == '\\' && i + 1 < chars.len() {
-                i += 1;
-                out.push(chars[i]);
-            } else if c == q {
-                in_quote = None;
-            }
-            i += 1;
-            continue;
-        }
-
-        if c == '"' || c == '\'' {
-            in_quote = Some(c);
-            out.push(c);
-            i += 1;
-            continue;
-        }
-
-        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
-            while i < chars.len() && chars[i] != '\n' {
-                i += 1;
-            }
-            continue;
-        }
-
-        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
-            i += 2;
-            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
-                i += 1;
-            }
-            i = (i + 2).min(chars.len());
-            continue;
-        }
-
-        out.push(c);
-        i += 1;
-    }
-    out
-}
-
-fn parse_file_url_to_path(raw: &str) -> Option<PathBuf> {
-    let trimmed = raw.trim();
-    let rest = trimmed
-        .strip_prefix("file://")
-        .or_else(|| trimmed.strip_prefix("FILE://"))?;
-    let path_part = if let Some(after_local) = rest.strip_prefix("localhost/") {
-        after_local
-    } else if let Some(after_slash) = rest.strip_prefix('/') {
-        after_slash
-    } else {
-        rest
-    };
-    let decoded = percent_decode_strict(path_part).ok()?;
-    #[cfg(windows)]
-    let normalized = decoded.replace('/', "\\");
-    #[cfg(not(windows))]
-    let normalized = format!("/{decoded}");
-    Some(PathBuf::from(normalized))
-}
-
-async fn start_loopback_http_connect_relay(
-    upstream_host: String,
-    upstream_port: u16,
-    upstream_user: Option<String>,
-    upstream_pass: Option<Zeroizing<String>>,
-    cancel: &CancellationToken,
-) -> AppResult<(String, LoopbackTunnelGuard)> {
-    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-        .await
-        .map_err(|e| {
-            AppError::ProxyConfig(format!("绑定本地 SOCKS5 中继监听端口失败: {e}"))
-        })?;
-    let local_addr = listener.local_addr().map_err(|e| {
-        AppError::ProxyConfig(format!(
-            "获取本地 SOCKS5 中继监听地址失败: {e}"
-        ))
-    })?;
-
-    let relay_user = generate_alphanumeric_secret(RELAY_CREDENTIAL_LEN);
-    let relay_pass = Zeroizing::new(generate_alphanumeric_secret(RELAY_CREDENTIAL_LEN));
-    let relay_url = format!("socks5://{relay_user}:{}@{local_addr}", relay_pass.as_str());
-
-    let relay_cancel = cancel.child_token();
-    let loop_cancel = relay_cancel.clone();
-    let last_error = Arc::new(Mutex::new(None));
-    let loop_error = Arc::clone(&last_error);
-
-    let accept_handle = tokio::spawn(async move {
-        let mut connections = JoinSet::new();
-        loop {
-            while connections.try_join_next().is_some() {}
-            tokio::select! {
-                biased;
-                _ = loop_cancel.cancelled() => {
-                    connections.abort_all();
-                    break;
-                }
-                Some(_) = connections.join_next(), if !connections.is_empty() => {}
-                accept_res = listener.accept() => {
-                    match accept_res {
-                        Ok((stream, _peer_addr)) => {
-                            let conn_cancel = loop_cancel.clone();
-                            let u_host = upstream_host.clone();
-                            let u_user = upstream_user.clone();
-                            let u_pass = upstream_pass.clone();
-                            let r_user = relay_user.clone();
-                            let r_pass = relay_pass.clone();
-                            let err_slot = Arc::clone(&loop_error);
-                            connections.spawn(async move {
-                                if let Err(err) = handle_socks5_client(
-                                    stream,
-                                    &r_user,
-                                    &r_pass,
-                                    &u_host,
-                                    upstream_port,
-                                    u_user.as_deref(),
-                                    u_pass.as_deref().map(String::as_str),
-                                    conn_cancel,
-                                    err_slot,
-                                ).await {
-                                    tracing::debug!(error = %sanitize_error_message(&err.to_string()), "loopback proxy tunnel closed");
-                                }
-                            });
-                        }
-                        Err(_) => break,
-                    }
-                }
-            }
-        }
-    });
-
-    Ok((
-        relay_url,
-        LoopbackTunnelGuard {
-            local_addr,
-            cancel: relay_cancel,
-            accept_abort: accept_handle.abort_handle(),
-            last_error,
-        },
+    Err(AppError::ProxyConfig(
+        "系统代理 ProxyServer 中未包含受支持的代理条目".to_string(),
     ))
 }
 
-fn generate_alphanumeric_secret(len: usize) -> String {
-    let mut rng = rand::rng();
-    (0..len)
-        .map(|_| rng.sample(Alphanumeric) as char)
-        .collect()
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let max_len = a.len().max(b.len());
-    let mut diff = a.len() ^ b.len();
-    for i in 0..max_len {
-        let ab = *a.get(i).unwrap_or(&0);
-        let bb = *b.get(i).unwrap_or(&0);
-        diff |= usize::from(ab ^ bb);
-    }
-    diff == 0
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn handle_socks5_client(
-    mut client: TcpStream,
-    relay_user: &str,
-    relay_pass: &str,
-    upstream_host: &str,
-    upstream_port: u16,
-    upstream_user: Option<&str>,
-    upstream_pass: Option<&str>,
-    cancel: CancellationToken,
-    last_error: Arc<Mutex<Option<String>>>,
-) -> AppResult<()> {
-    let mut upstream = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Err(AppError::Cancelled),
-        res = tokio::time::timeout(
-            RELAY_HANDSHAKE_TIMEOUT,
-            perform_socks5_connect_handshake(
-                &mut client,
-                relay_user,
-                relay_pass,
-                upstream_host,
-                upstream_port,
-                upstream_user,
-                upstream_pass,
-                &cancel,
-                &last_error,
-            ),
-        ) => match res {
-            Ok(inner) => inner?,
-            Err(_) => {
-                record_relay_error(&last_error, "HTTP CONNECT 代理握手超时".to_string());
-                let _ = send_socks5_reply(&mut client, 0x06).await;
-                return Err(AppError::ProxyConfig("HTTP CONNECT 代理握手超时".to_string()));
-            }
-        }
-    };
-
-    tokio::select! {
-        biased;
-        _ = cancel.cancelled() => {}
-        _ = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {}
+fn resolve_system_proxy() -> ProxyEndpoint {
+    if let Some(server) = read_windows_registry_proxy()
+        && let Ok(ep) = parse_windows_proxy_server(&server)
+    {
+        return ep;
     }
 
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn perform_socks5_connect_handshake(
-    client: &mut TcpStream,
-    relay_user: &str,
-    relay_pass: &str,
-    upstream_host: &str,
-    upstream_port: u16,
-    upstream_user: Option<&str>,
-    upstream_pass: Option<&str>,
-    cancel: &CancellationToken,
-    last_error: &Arc<Mutex<Option<String>>>,
-) -> AppResult<TcpStream> {
-    // 1. SOCKS5 协议握手
-    let mut greeting = [0u8; 2];
-    client.read_exact(&mut greeting).await?;
-    if greeting[0] != 0x05 || greeting[1] == 0 {
-        return Err(AppError::ProxyConfig(
-            "本地客户端发送了无效的 SOCKS5 握手头".to_string(),
-        ));
-    }
-    let mut methods = vec![0u8; usize::from(greeting[1])];
-    client.read_exact(&mut methods).await?;
-    if !methods.contains(&0x02) {
-        let _ = client.write_all(&[0x05, 0xFF]).await;
-        let _ = client.flush().await;
-        return Err(AppError::ProxyConfig(
-            "本地 SOCKS5 客户端未提供用户名密码鉴权方式".to_string(),
-        ));
-    }
-    client.write_all(&[0x05, 0x02]).await?;
-    client.flush().await?;
-
-    // 2. RFC 1929 用户名密码鉴权
-    let mut auth_hdr = [0u8; 2];
-    client.read_exact(&mut auth_hdr).await?;
-    if auth_hdr[0] != 0x01 || auth_hdr[1] == 0 {
-        let _ = client.write_all(&[0x01, 0x01]).await;
-        let _ = client.flush().await;
-        return Err(AppError::ProxyConfig(
-            "无效的 RFC 1929 鉴权报文头".to_string(),
-        ));
-    }
-    let mut user_buf = vec![0u8; usize::from(auth_hdr[1])];
-    client.read_exact(&mut user_buf).await?;
-
-    let mut plen_buf = [0u8; 1];
-    client.read_exact(&mut plen_buf).await?;
-    if plen_buf[0] == 0 {
-        let _ = client.write_all(&[0x01, 0x01]).await;
-        let _ = client.flush().await;
-        return Err(AppError::ProxyConfig(
-            "RFC 1929 鉴权密码不能为空".to_string(),
-        ));
-    }
-    let mut pass_buf = Zeroizing::new(vec![0u8; usize::from(plen_buf[0])]);
-    client.read_exact(&mut pass_buf).await?;
-
-    let user_ok = constant_time_eq(&user_buf, relay_user.as_bytes());
-    let pass_ok = constant_time_eq(&pass_buf, relay_pass.as_bytes());
-    if !(user_ok && pass_ok) {
-        let _ = client.write_all(&[0x01, 0x01]).await;
-        let _ = client.flush().await;
-        return Err(AppError::ProxyConfig(
-            "本地回环 SOCKS5 中继鉴权失败".to_string(),
-        ));
-    }
-    client.write_all(&[0x01, 0x00]).await?;
-    client.flush().await?;
-
-    // 3. SOCKS5 CONNECT 请求解析
-    let mut req_hdr = [0u8; 4];
-    client.read_exact(&mut req_hdr).await?;
-    if req_hdr[0] != 0x05 || req_hdr[2] != 0x00 {
-        let _ = send_socks5_reply(client, 0x01).await;
-        return Err(AppError::ProxyConfig(
-            "无效的 SOCKS5 请求头".to_string(),
-        ));
-    }
-    if req_hdr[1] != 0x01 {
-        let _ = send_socks5_reply(client, 0x07).await;
-        return Err(AppError::ProxyConfig(
-            "不支持的 SOCKS5 命令（仅支持 CONNECT）".to_string(),
-        ));
-    }
-
-    let target_authority = match req_hdr[3] {
-        0x01 => {
-            let mut addr_port = [0u8; 6];
-            client.read_exact(&mut addr_port).await?;
-            let ip = Ipv4Addr::new(addr_port[0], addr_port[1], addr_port[2], addr_port[3]);
-            let port = u16::from_be_bytes([addr_port[4], addr_port[5]]);
-            if port == 0 {
-                let _ = send_socks5_reply(client, 0x01).await;
-                return Err(AppError::ProxyConfig(
-                    "SOCKS5 CONNECT 目标端口不能为 0".to_string(),
-                ));
-            }
-            format!("{ip}:{port}")
-        }
-        0x03 => {
-            let mut len_buf = [0u8; 1];
-            client.read_exact(&mut len_buf).await?;
-            if len_buf[0] == 0 {
-                let _ = send_socks5_reply(client, 0x08).await;
-                return Err(AppError::ProxyConfig(
-                    "SOCKS5 CONNECT 目标域名不能为空".to_string(),
-                ));
-            }
-            let mut domain_buf = vec![0u8; usize::from(len_buf[0])];
-            client.read_exact(&mut domain_buf).await?;
-            let mut port_buf = [0u8; 2];
-            client.read_exact(&mut port_buf).await?;
-            let port = u16::from_be_bytes(port_buf);
-            let Ok(domain) = String::from_utf8(domain_buf) else {
-                let _ = send_socks5_reply(client, 0x08).await;
-                return Err(AppError::ProxyConfig(
-                    "SOCKS5 CONNECT 目标域名不是有效的 UTF-8".to_string(),
-                ));
-            };
-            if domain.is_empty()
-                || domain.contains(['\r', '\n', '\0', '/'])
-                || domain.contains(char::is_whitespace)
-                || domain.chars().any(char::is_control)
-            {
-                let _ = send_socks5_reply(client, 0x08).await;
-                return Err(AppError::ProxyConfig(
-                    "SOCKS5 CONNECT 目标域名无效".to_string(),
-                ));
-            }
-            if port == 0 {
-                let _ = send_socks5_reply(client, 0x01).await;
-                return Err(AppError::ProxyConfig(
-                    "SOCKS5 CONNECT 目标端口不能为 0".to_string(),
-                ));
-            }
-            format_host_port(&domain, port)
-        }
-        0x04 => {
-            let mut addr_port = [0u8; 18];
-            client.read_exact(&mut addr_port).await?;
-            let mut octets = [0u8; 16];
-            octets.copy_from_slice(&addr_port[..16]);
-            let ip = Ipv6Addr::from(octets);
-            let port = u16::from_be_bytes([addr_port[16], addr_port[17]]);
-            if port == 0 {
-                let _ = send_socks5_reply(client, 0x01).await;
-                return Err(AppError::ProxyConfig(
-                    "SOCKS5 CONNECT 目标端口不能为 0".to_string(),
-                ));
-            }
-            format!("[{ip}]:{port}")
-        }
-        _ => {
-            let _ = send_socks5_reply(client, 0x08).await;
-            return Err(AppError::ProxyConfig(
-                "不支持的 SOCKS5 地址类型".to_string(),
-            ));
-        }
-    };
-
-    // 4. 连接上游 HTTP CONNECT 代理
-    let upstream_connect_target = format_host_port(upstream_host, upstream_port);
-    let connect_res = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Err(AppError::Cancelled),
-        res = TcpStream::connect((upstream_host, upstream_port)) => res,
-    };
-    let mut upstream = match connect_res {
-        Ok(s) => s,
-        Err(err) => {
-            let msg = format!("连接上游 HTTP 代理 {upstream_connect_target} 失败: {err}");
-            record_relay_error(last_error, msg.clone());
-            let _ = send_socks5_reply(client, 0x05).await;
-            return Err(AppError::ProxyConfig(msg));
-        }
-    };
-
-    let mut connect_req = Zeroizing::new(format!(
-        "CONNECT {target_authority} HTTP/1.1\r\nHost: {target_authority}\r\nProxy-Connection: Keep-Alive\r\n"
-    ));
-    if upstream_user.is_some() || upstream_pass.is_some() {
-        let user = upstream_user.unwrap_or("");
-        let pass = upstream_pass.unwrap_or("");
-        let raw_pair = Zeroizing::new(format!("{user}:{pass}"));
-        let encoded = Zeroizing::new(BASE64_STANDARD.encode(raw_pair.as_bytes()));
-        connect_req.push_str("Proxy-Authorization: Basic ");
-        connect_req.push_str(&encoded);
-        connect_req.push_str("\r\n");
-    }
-    connect_req.push_str("\r\n");
-
-    upstream.write_all(connect_req.as_bytes()).await?;
-    upstream.flush().await?;
-
-    // 5. 读取 HTTP/1.x CONNECT 响应并保留紧随其后的流水线字节
-    let mut resp_buf = Vec::with_capacity(512);
-    let mut chunk = [0u8; 1024];
-    let header_end = loop {
-        if !is_http1x_prefix_or_partial(&resp_buf) {
-            let msg = format!(
-                "上游代理 {upstream_connect_target} 返回了非 HTTP/1.x 数据（不支持直连 TLS-to-proxy，请改用明文 http:// CONNECT 或 socks5://）"
-            );
-            record_relay_error(last_error, msg.clone());
-            let _ = send_socks5_reply(client, 0x01).await;
-            return Err(AppError::ProxyConfig(msg));
-        }
-
-        if let Some(idx) = find_double_crlf(&resp_buf) {
-            break idx + 4;
-        }
-
-        if resp_buf.len() >= MAX_CONNECT_RESPONSE_BYTES {
-            let msg = format!(
-                "上游代理 {upstream_connect_target} 响应头超出 {MAX_CONNECT_RESPONSE_BYTES} 字节上限"
-            );
-            record_relay_error(last_error, msg.clone());
-            let _ = send_socks5_reply(client, 0x01).await;
-            return Err(AppError::ProxyConfig(msg));
-        }
-
-        let n = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(AppError::Cancelled),
-            res = upstream.read(&mut chunk) => match res {
-                Ok(n) => n,
-                Err(err) => {
-                    let msg = format!(
-                        "上游代理 {upstream_connect_target} 在 CONNECT 握手期间发生错误: {err}"
-                    );
-                    record_relay_error(last_error, msg.clone());
-                    let _ = send_socks5_reply(client, 0x01).await;
-                    return Err(AppError::ProxyConfig(msg));
-                }
-            },
-        };
-        if n == 0 {
-            let msg = if !resp_buf.is_empty() && !is_http1x_prefix_or_partial(&resp_buf) {
-                format!(
-                    "上游代理 {upstream_connect_target} 在关闭连接前返回了非 HTTP/1.x 响应（不支持直连 TLS-to-proxy，请改用明文 http:// CONNECT 或 socks5://）"
-                )
-            } else {
-                format!(
-                    "上游代理 {upstream_connect_target} 在 CONNECT 握手期间关闭了连接"
-                )
-            };
-            record_relay_error(last_error, msg.clone());
-            let _ = send_socks5_reply(client, 0x01).await;
-            return Err(AppError::ProxyConfig(msg));
-        }
-        resp_buf.extend_from_slice(&chunk[..n]);
-    };
-
-    let header_bytes = &resp_buf[..header_end];
-    let trailing = &resp_buf[header_end..];
-    if let Err(err) = validate_http_connect_response(header_bytes, &upstream_connect_target) {
-        record_relay_error(last_error, err.to_string());
-        let _ = send_socks5_reply(client, 0x02).await;
-        return Err(err);
-    }
-
-    send_socks5_reply(client, 0x00).await?;
-    if !trailing.is_empty() {
-        client.write_all(trailing).await?;
-        client.flush().await?;
-    }
-    clear_relay_error(last_error);
-
-    Ok(upstream)
-}
-
-fn record_relay_error(slot: &Arc<Mutex<Option<String>>>, msg: String) {
-    if let Ok(mut guard) = slot.lock() {
-        *guard = Some(sanitize_error_message(&msg));
-    }
-}
-
-fn clear_relay_error(slot: &Arc<Mutex<Option<String>>>) {
-    if let Ok(mut guard) = slot.lock() {
-        *guard = None;
-    }
-}
-
-fn is_http1x_prefix_or_partial(bytes: &[u8]) -> bool {
-    if bytes.len() < 7 {
-        b"HTTP/1.".starts_with(bytes)
-    } else {
-        bytes.starts_with(b"HTTP/1.")
-    }
-}
-
-fn find_double_crlf(bytes: &[u8]) -> Option<usize> {
-    bytes.windows(4).position(|w| w == b"\r\n\r\n")
-}
-
-/// 校验上游 HTTP CONNECT 响应状态行是否为 `HTTP/1.0 200` 或 `HTTP/1.1 200`。
-pub fn validate_http_connect_response(
-    header_bytes: &[u8],
-    upstream_label: &str,
-) -> AppResult<()> {
-    let header_str = std::str::from_utf8(header_bytes).map_err(|_| {
-        AppError::ProxyConfig(format!(
-            "上游代理 {upstream_label} 返回了非 UTF-8 且非 HTTP/1.x 的响应（不支持直连 TLS-to-proxy，请改用明文 http:// CONNECT 或 socks5://）"
-        ))
-    })?;
-    let status_line = header_str.split("\r\n").next().unwrap_or("");
-    let mut parts = status_line.split_whitespace();
-    let version = parts.next().unwrap_or("");
-    let code = parts.next().unwrap_or("");
-
-    if !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
-        return Err(AppError::ProxyConfig(format!(
-            "上游代理 {upstream_label} 返回了非 HTTP/1.x 状态行（不支持直连 TLS-to-proxy，请改用明文 http:// CONNECT 或 socks5://）"
-        )));
-    }
-    if code != "200" {
-        return Err(AppError::ProxyConfig(format!(
-            "上游代理 {upstream_label} 拒绝了 CONNECT 请求（HTTP 状态码 {code}）"
-        )));
-    }
-    Ok(())
-}
-
-async fn send_socks5_reply(stream: &mut TcpStream, rep: u8) -> std::io::Result<()> {
-    stream
-        .write_all(&[0x05, rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-        .await?;
-    stream.flush().await
-}
-
-fn read_env_proxy_impl() -> Option<String> {
-    const KEYS: &[&str] = &[
-        "ALL_PROXY",
-        "all_proxy",
-        "HTTPS_PROXY",
-        "https_proxy",
-        "HTTP_PROXY",
-        "http_proxy",
-    ];
-    for key in KEYS {
-        if let Ok(val) = std::env::var(key) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
+    for key in ["ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
+        if let Ok(val) = std::env::var(key)
+            && !val.trim().is_empty()
+            && let Ok(ep) = parse_proxy_url(&val)
+        {
+            return ep;
         }
     }
-    None
-}
 
-fn expand_env_placeholders(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut rest = raw;
-    while let Some(start) = rest.find('%') {
-        out.push_str(&rest[..start]);
-        let after_first = &rest[start + 1..];
-        if let Some(end) = after_first.find('%') {
-            let var_name = &after_first[..end];
-            if !var_name.is_empty()
-                && let Ok(val) = std::env::var(var_name)
-            {
-                out.push_str(&val);
-            } else {
-                out.push('%');
-                out.push_str(var_name);
-                out.push('%');
-            }
-            rest = &after_first[end + 1..];
-        } else {
-            out.push('%');
-            out.push_str(after_first);
-            return out;
-        }
-    }
-    out.push_str(rest);
-    out
+    ProxyEndpoint::Direct
 }
 
 #[cfg(windows)]
-fn read_wininet_registry_impl() -> AppResult<Option<RawSystemProxySettings>> {
-    use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
-    use windows::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
-        RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
-    };
+fn read_windows_registry_proxy() -> Option<String> {
+    use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegOpenKeyExW};
     use windows::core::PCWSTR;
 
-    struct RegKeyGuard(HKEY);
-    impl Drop for RegKeyGuard {
-        fn drop(&mut self) {
-            let _ = unsafe { RegCloseKey(self.0) };
-        }
-    }
-
-    fn to_wide_null(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
-    fn query_dword(hkey: HKEY, name: &str) -> Option<u32> {
-        let wide_name = to_wide_null(name);
-        let mut reg_type = REG_VALUE_TYPE(0);
-        let mut buf = [0u8; 4];
-        let mut len = 4u32;
-        let status = unsafe {
-            RegQueryValueExW(
-                hkey,
-                PCWSTR(wide_name.as_ptr()),
-                None,
-                Some(&mut reg_type),
-                Some(buf.as_mut_ptr()),
-                Some(&mut len),
-            )
-        };
-        if status.is_ok() && reg_type == REG_DWORD && len == 4 {
-            Some(u32::from_le_bytes(buf))
-        } else {
-            None
-        }
-    }
-
-    fn query_string(hkey: HKEY, name: &str) -> Option<String> {
-        let wide_name = to_wide_null(name);
-        let mut reg_type = REG_VALUE_TYPE(0);
-        let mut byte_len = 0u32;
-        let probe = unsafe {
-            RegQueryValueExW(
-                hkey,
-                PCWSTR(wide_name.as_ptr()),
-                None,
-                Some(&mut reg_type),
-                None,
-                Some(&mut byte_len),
-            )
-        };
-        if probe.is_err() || byte_len == 0 {
-            return None;
-        }
-        if reg_type != REG_SZ && reg_type != REG_EXPAND_SZ {
-            return None;
-        }
-
-        let mut buf = vec![0u8; byte_len as usize];
-        let read_res = unsafe {
-            RegQueryValueExW(
-                hkey,
-                PCWSTR(wide_name.as_ptr()),
-                None,
-                Some(&mut reg_type),
-                Some(buf.as_mut_ptr()),
-                Some(&mut byte_len),
-            )
-        };
-        if read_res.is_err() {
-            return None;
-        }
-
-        let u16_slice: Vec<u16> = buf[..byte_len as usize]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        let raw = String::from_utf16_lossy(&u16_slice)
-            .trim_end_matches('\0')
-            .trim()
-            .to_string();
-        if raw.is_empty() {
-            return None;
-        }
-        if reg_type == REG_EXPAND_SZ {
-            Some(expand_env_placeholders(&raw))
-        } else {
-            Some(raw)
-        }
-    }
-
-    let subkey = to_wide_null(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\0"
+        .encode_utf16()
+        .collect();
     let mut hkey = HKEY::default();
     let status = unsafe {
         RegOpenKeyExW(
@@ -1637,1110 +304,383 @@ fn read_wininet_registry_impl() -> AppResult<Option<RawSystemProxySettings>> {
         )
     };
     if status.is_err() {
-        if status == ERROR_FILE_NOT_FOUND {
-            return Ok(None);
-        }
-        return Err(AppError::ProxyConfig(format!(
-            "打开 Windows Internet Settings 注册表键失败: {status:?}"
-        )));
+        return None;
     }
-    let guard = RegKeyGuard(hkey);
 
-    let proxy_enable = query_dword(guard.0, "ProxyEnable").unwrap_or(0) != 0;
-    let proxy_server = query_string(guard.0, "ProxyServer");
-    let proxy_override = query_string(guard.0, "ProxyOverride");
-    let auto_config_url = query_string(guard.0, "AutoConfigURL");
-
-    Ok(Some(RawSystemProxySettings {
-        proxy_enable,
-        proxy_server,
-        proxy_override,
-        auto_config_url,
-        auto_detect: false,
-    }))
-}
-
-#[cfg(not(windows))]
-fn read_wininet_registry_impl() -> AppResult<Option<RawSystemProxySettings>> {
-    Ok(None)
+    let enabled = query_reg_dword(hkey, "ProxyEnable").unwrap_or(0) != 0;
+    let server = if enabled {
+        query_reg_string(hkey, "ProxyServer")
+    } else {
+        None
+    };
+    let _ = unsafe { RegCloseKey(hkey) };
+    server
 }
 
 #[cfg(windows)]
-fn read_winhttp_ie_config_impl() -> AppResult<Option<RawSystemProxySettings>> {
-    use windows::Win32::Foundation::{GlobalFree, HGLOBAL};
-    use windows::Win32::Networking::WinHttp::{
-        WINHTTP_CURRENT_USER_IE_PROXY_CONFIG, WinHttpGetIEProxyConfigForCurrentUser,
-    };
-    use windows::core::PWSTR;
-
-    struct IeConfigGuard(WINHTTP_CURRENT_USER_IE_PROXY_CONFIG);
-    impl Drop for IeConfigGuard {
-        fn drop(&mut self) {
-            if !self.0.lpszAutoConfigUrl.is_null() {
-                let _ = unsafe { GlobalFree(Some(HGLOBAL(self.0.lpszAutoConfigUrl.0 as _))) };
-            }
-            if !self.0.lpszProxy.is_null() {
-                let _ = unsafe { GlobalFree(Some(HGLOBAL(self.0.lpszProxy.0 as _))) };
-            }
-            if !self.0.lpszProxyBypass.is_null() {
-                let _ = unsafe { GlobalFree(Some(HGLOBAL(self.0.lpszProxyBypass.0 as _))) };
-            }
-        }
-    }
-
-    fn pwstr_to_opt(p: PWSTR) -> Option<String> {
-        if p.is_null() {
-            return None;
-        }
-        let s = unsafe { p.to_string().ok() }?;
-        let trimmed = s.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_string())
-    }
-
-    let mut cfg = WINHTTP_CURRENT_USER_IE_PROXY_CONFIG::default();
-    if unsafe { WinHttpGetIEProxyConfigForCurrentUser(&mut cfg) }.is_err() {
-        return Ok(None);
-    }
-    let guard = IeConfigGuard(cfg);
-
-    let auto_detect = guard.0.fAutoDetect.as_bool();
-    let auto_config_url = pwstr_to_opt(guard.0.lpszAutoConfigUrl);
-    let proxy_server = pwstr_to_opt(guard.0.lpszProxy);
-    let proxy_override = pwstr_to_opt(guard.0.lpszProxyBypass);
-
-    let proxy_enable = proxy_server.is_some();
-    if !auto_detect && auto_config_url.is_none() && proxy_server.is_none() {
-        return Ok(None);
-    }
-
-    Ok(Some(RawSystemProxySettings {
-        proxy_enable,
-        proxy_server,
-        proxy_override,
-        auto_config_url,
-        auto_detect,
-    }))
-}
-
-#[cfg(not(windows))]
-fn read_winhttp_ie_config_impl() -> AppResult<Option<RawSystemProxySettings>> {
-    Ok(None)
-}
-
-#[cfg(windows)]
-fn resolve_winhttp_pac_impl(
-    auto_config_url: Option<&str>,
-    auto_detect: bool,
-    target_url: &str,
-) -> AppResult<Option<String>> {
-    use windows::Win32::Foundation::{GlobalFree, HGLOBAL};
-    use windows::Win32::Networking::WinHttp::{
-        WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_AUTO_DETECT_TYPE_DHCP,
-        WINHTTP_AUTO_DETECT_TYPE_DNS_A, WINHTTP_AUTOPROXY_AUTO_DETECT,
-        WINHTTP_AUTOPROXY_CONFIG_URL, WINHTTP_AUTOPROXY_OPTIONS, WINHTTP_PROXY_INFO,
-        WinHttpCloseHandle, WinHttpGetProxyForUrl, WinHttpOpen, WinHttpSetTimeouts,
-    };
+fn query_reg_dword(hkey: windows::Win32::System::Registry::HKEY, name: &str) -> Option<u32> {
+    use windows::Win32::System::Registry::{RRF_RT_REG_DWORD, RegGetValueW};
     use windows::core::PCWSTR;
 
-    struct SessionGuard(*mut std::ffi::c_void);
-    impl Drop for SessionGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                let _ = unsafe { WinHttpCloseHandle(self.0) };
-            }
-        }
-    }
-
-    struct ProxyInfoGuard(WINHTTP_PROXY_INFO);
-    impl Drop for ProxyInfoGuard {
-        fn drop(&mut self) {
-            if !self.0.lpszProxy.is_null() {
-                let _ = unsafe { GlobalFree(Some(HGLOBAL(self.0.lpszProxy.0 as _))) };
-            }
-            if !self.0.lpszProxyBypass.is_null() {
-                let _ = unsafe { GlobalFree(Some(HGLOBAL(self.0.lpszProxyBypass.0 as _))) };
-            }
-        }
-    }
-
-    let ua: Vec<u16> = "tg-archive/1.0\0".encode_utf16().collect();
-    let session = unsafe {
-        WinHttpOpen(
-            PCWSTR(ua.as_ptr()),
-            WINHTTP_ACCESS_TYPE_NO_PROXY,
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut val: u32 = 0;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let ok = unsafe {
+        RegGetValueW(
+            hkey,
             PCWSTR::null(),
-            PCWSTR::null(),
-            0,
+            PCWSTR(wide.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut val as *mut u32).cast()),
+            Some(&mut size),
         )
     };
-    if session.is_null() {
-        return Ok(None);
-    }
-    let session_guard = SessionGuard(session);
-    let _ = unsafe { WinHttpSetTimeouts(session_guard.0, 400, 400, 400, 400) };
+    ok.is_ok().then_some(val)
+}
 
-    let auto_url_wide: Vec<u16>;
-    let mut opts = WINHTTP_AUTOPROXY_OPTIONS::default();
-    if let Some(url) = auto_config_url.map(str::trim).filter(|s| !s.is_empty()) {
-        auto_url_wide = url.encode_utf16().chain(std::iter::once(0)).collect();
-        opts.dwFlags = WINHTTP_AUTOPROXY_CONFIG_URL;
-        opts.lpszAutoConfigUrl = PCWSTR(auto_url_wide.as_ptr());
-        opts.fAutoLogonIfChallenged = true.into();
-    } else if auto_detect {
-        opts.dwFlags = WINHTTP_AUTOPROXY_AUTO_DETECT;
-        opts.dwAutoDetectFlags =
-            WINHTTP_AUTO_DETECT_TYPE_DHCP | WINHTTP_AUTO_DETECT_TYPE_DNS_A;
-        opts.fAutoLogonIfChallenged = true.into();
-    } else {
-        return Ok(None);
-    }
+#[cfg(windows)]
+fn query_reg_string(hkey: windows::Win32::System::Registry::HKEY, name: &str) -> Option<String> {
+    use windows::Win32::System::Registry::{RRF_RT_REG_SZ, RegGetValueW};
+    use windows::core::PCWSTR;
 
-    let target_wide: Vec<u16> = target_url
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let mut proxy_info = WINHTTP_PROXY_INFO::default();
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut size: u32 = 0;
+    let probe = unsafe {
+        RegGetValueW(
+            hkey,
+            PCWSTR::null(),
+            PCWSTR(wide.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut size),
+        )
+    };
+    if probe.is_err() || size < 2 {
+        return None;
+    }
+    let mut buf = vec![0u16; (size as usize).div_ceil(2)];
     let ok = unsafe {
-        WinHttpGetProxyForUrl(
-            session_guard.0,
-            PCWSTR(target_wide.as_ptr()),
-            &mut opts,
-            &mut proxy_info,
+        RegGetValueW(
+            hkey,
+            PCWSTR::null(),
+            PCWSTR(wide.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut size),
         )
     };
     if ok.is_err() {
-        return Ok(None);
+        return None;
     }
-    let info_guard = ProxyInfoGuard(proxy_info);
-    if info_guard.0.lpszProxy.is_null() {
-        return Ok(None);
-    }
-    let raw = unsafe { info_guard.0.lpszProxy.to_string() }.ok();
-    Ok(raw
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            // WinHttpGetProxyForUrl 可能返回 `PROXY host:port`、`SOCKS host:port`、`DIRECT`，
-            // 也可能返回裸 `host:port` 或 `http=host:port;socks=host:port`。
-            let upper = s.to_ascii_uppercase();
-            if upper.starts_with("PROXY ")
-                || upper.starts_with("SOCKS ")
-                || upper.starts_with("SOCKS5 ")
-                || upper.starts_with("HTTP ")
-                || upper.starts_with("HTTPS ")
-                || upper.starts_with("DIRECT")
-                || s.contains('=')
-            {
-                s
-            } else {
-                format!("PROXY {s}")
-            }
-        }))
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let text = String::from_utf16_lossy(&buf[..len]).trim().to_string();
+    (!text.is_empty()).then_some(text)
 }
 
 #[cfg(not(windows))]
-fn resolve_winhttp_pac_impl(
-    _auto_config_url: Option<&str>,
-    _auto_detect: bool,
-    _target_url: &str,
-) -> AppResult<Option<String>> {
-    Ok(None)
+fn read_windows_registry_proxy() -> Option<String> {
+    None
 }
 
-#[allow(dead_code)]
-fn _assert_ip_addr_parse_helper(_ip: IpAddr) {}
+async fn start_loopback_http_relay(
+    upstream_host: String,
+    upstream_port: u16,
+    upstream_user: Option<String>,
+    upstream_pass: Option<String>,
+    cancel: CancellationToken,
+) -> AppResult<LoopbackTunnelGuard> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .map_err(|e| AppError::ProxyConfig(format!("绑定本地代理中继端口失败: {e}")))?;
+    let local_addr = listener
+        .local_addr()
+        .map_err(|e| AppError::ProxyConfig(format!("获取本地代理中继端口失败: {e}")))?;
+
+    let last_error = Arc::new(Mutex::new(None));
+    let cancel_bg = cancel.clone();
+    let err_bg = Arc::clone(&last_error);
+
+    let accept_task = tokio::spawn(async move {
+        let mut active: JoinSet<()> = JoinSet::new();
+        loop {
+            while active.try_join_next().is_some() {}
+            tokio::select! {
+                biased;
+                _ = cancel_bg.cancelled() => {
+                    active.abort_all();
+                    break;
+                }
+                Some(_) = active.join_next(), if !active.is_empty() => {}
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else { break; };
+                    let host = upstream_host.clone();
+                    let user = upstream_user.clone();
+                    let pass = upstream_pass.clone();
+                    let conn_cancel = cancel_bg.clone();
+                    let err_slot = Arc::clone(&err_bg);
+                    active.spawn(async move {
+                        if let Err(err) = handle_socks5_to_http(
+                            stream, &host, upstream_port, user.as_deref(), pass.as_deref(), &conn_cancel,
+                        ).await
+                            && !matches!(err, AppError::Cancelled)
+                        {
+                            *err_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(err.to_string());
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    Ok(LoopbackTunnelGuard {
+        local_addr,
+        cancel,
+        accept_task,
+        last_error,
+    })
+}
+
+async fn handle_socks5_to_http(
+    mut client: TcpStream,
+    upstream_host: &str,
+    upstream_port: u16,
+    upstream_user: Option<&str>,
+    upstream_pass: Option<&str>,
+    cancel: &CancellationToken,
+) -> AppResult<()> {
+    // 1. 极简无认证 SOCKS5 握手
+    let mut header = [0u8; 2];
+    client.read_exact(&mut header).await?;
+    if header[0] != 0x05 {
+        return Err(AppError::ProxyConfig("本地 SOCKS5 握手版本无效".to_string()));
+    }
+    let mut methods = vec![0u8; usize::from(header[1])];
+    client.read_exact(&mut methods).await?;
+    client.write_all(&[0x05, 0x00]).await?;
+
+    // 2. 读取 SOCKS5 CONNECT 目标地址
+    let mut req = [0u8; 4];
+    client.read_exact(&mut req).await?;
+    if req[0] != 0x05 || req[1] != 0x01 {
+        return Err(AppError::ProxyConfig("仅支持 SOCKS5 CONNECT 请求".to_string()));
+    }
+    let target = match req[3] {
+        0x01 => {
+            let mut ip = [0u8; 4];
+            let mut port = [0u8; 2];
+            client.read_exact(&mut ip).await?;
+            client.read_exact(&mut port).await?;
+            format!("{}:{}", Ipv4Addr::from(ip), u16::from_be_bytes(port))
+        }
+        0x03 => {
+            let mut len = [0u8; 1];
+            client.read_exact(&mut len).await?;
+            let mut domain = vec![0u8; usize::from(len[0])];
+            let mut port = [0u8; 2];
+            client.read_exact(&mut domain).await?;
+            client.read_exact(&mut port).await?;
+            format!(
+                "{}:{}",
+                String::from_utf8_lossy(&domain),
+                u16::from_be_bytes(port)
+            )
+        }
+        0x04 => {
+            let mut ip = [0u8; 16];
+            let mut port = [0u8; 2];
+            client.read_exact(&mut ip).await?;
+            client.read_exact(&mut port).await?;
+            format!("[{}]:{}", Ipv6Addr::from(ip), u16::from_be_bytes(port))
+        }
+        _ => return Err(AppError::ProxyConfig("不支持的 SOCKS5 地址类型".to_string())),
+    };
+
+    // 3. 建立上游 HTTP CONNECT 隧道
+    let upstream_addr = format_host_port(upstream_host, upstream_port);
+    let mut upstream = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(AppError::Cancelled),
+        res = tokio::time::timeout(HANDSHAKE_TIMEOUT, TcpStream::connect(&upstream_addr)) => {
+            res.map_err(|_| AppError::ProxyConfig("连接上游 HTTP 代理超时".to_string()))?
+                .map_err(|e| AppError::ProxyConfig(format!("连接上游 HTTP 代理 {upstream_addr} 失败: {e}")))?
+        }
+    };
+
+    let mut connect_req = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n");
+    if upstream_user.is_some() || upstream_pass.is_some() {
+        let cred = format!(
+            "{}:{}",
+            upstream_user.unwrap_or(""),
+            upstream_pass.unwrap_or("")
+        );
+        connect_req.push_str(&format!(
+            "Proxy-Authorization: Basic {}\r\n",
+            BASE64_STANDARD.encode(cred.as_bytes())
+        ));
+    }
+    connect_req.push_str("\r\n");
+    upstream.write_all(connect_req.as_bytes()).await?;
+
+    let mut resp_buf = Vec::with_capacity(512);
+    let mut chunk = [0u8; 512];
+    let header_end = loop {
+        let n = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(AppError::Cancelled),
+            res = tokio::time::timeout(HANDSHAKE_TIMEOUT, upstream.read(&mut chunk)) => {
+                res.map_err(|_| AppError::ProxyConfig("上游 HTTP CONNECT 握手超时".to_string()))??
+            }
+        };
+        if n == 0 {
+            return Err(AppError::ProxyConfig("上游 HTTP 代理提前关闭连接".to_string()));
+        }
+        resp_buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = resp_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if resp_buf.len() > 8192 {
+            return Err(AppError::ProxyConfig("上游 HTTP 代理响应头过长".to_string()));
+        }
+    };
+
+    let status_line = std::str::from_utf8(&resp_buf[..header_end])
+        .unwrap_or("")
+        .lines()
+        .next()
+        .unwrap_or("");
+    let code = status_line.split_whitespace().nth(1).unwrap_or("");
+    if code != "200" {
+        let _ = client.write_all(&[0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+        return Err(AppError::ProxyConfig(format!(
+            "上游 HTTP 代理拒绝 CONNECT 请求（状态码: {code}）"
+        )));
+    }
+
+    // 4. 回复 SOCKS5 成功并透传剩余字节与双向流量
+    client
+        .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+        .await?;
+    if header_end < resp_buf.len() {
+        client.write_all(&resp_buf[header_end..]).await?;
+    }
+
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(AppError::Cancelled),
+        res = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {
+            let _ = res;
+            Ok(())
+        }
+    }
+}
+
+fn format_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncBufReadExt as _, BufReader};
-    use tokio_socks::Error as SocksError;
-    use tokio_socks::tcp::Socks5Stream;
-
-    #[derive(Default)]
-    struct MockSystemProxyReader {
-        wininet: Option<RawSystemProxySettings>,
-        winhttp: Option<RawSystemProxySettings>,
-        env_proxy: Option<String>,
-        pac_directive: Option<String>,
-        pac_delay: Duration,
-    }
-
-    impl SystemProxyReader for MockSystemProxyReader {
-        fn read_wininet_registry(&self) -> AppResult<Option<RawSystemProxySettings>> {
-            Ok(self.wininet.clone())
-        }
-
-        fn read_winhttp_ie_config(&self) -> AppResult<Option<RawSystemProxySettings>> {
-            Ok(self.winhttp.clone())
-        }
-
-        fn read_env_proxy(&self) -> Option<String> {
-            self.env_proxy.clone()
-        }
-
-        fn resolve_pac_directive(
-            &self,
-            auto_config_url: Option<&str>,
-            _auto_detect: bool,
-            _target_url: &str,
-        ) -> AppResult<Option<String>> {
-            if !self.pac_delay.is_zero() {
-                std::thread::sleep(self.pac_delay);
-            }
-            if let Some(url) = auto_config_url
-                && let Some(path) = parse_file_url_to_path(url)
-                && let Ok(script) = std::fs::read_to_string(&path)
-                && let Some(dir) = extract_simple_pac_directives(&script)
-            {
-                return Ok(Some(dir));
-            }
-            Ok(self.pac_directive.clone())
-        }
-    }
 
     #[test]
-    fn parses_windows_proxy_server_formats() {
+    fn parses_proxy_urls_and_windows_proxy_server() {
         assert_eq!(
-            parse_windows_proxy_server("127.0.0.1:7890").unwrap(),
-            ProxyEndpoint::HttpConnect {
-                host: "127.0.0.1".into(),
-                port: 7890,
-                username: None,
-                password: None,
-            }
-        );
-
-        assert_eq!(
-            parse_windows_proxy_server("[::1]:7890").unwrap(),
-            ProxyEndpoint::HttpConnect {
-                host: "::1".into(),
-                port: 7890,
-                username: None,
-                password: None,
-            }
-        );
-
-        assert_eq!(
-            parse_windows_proxy_server("http=127.0.0.1:7890;https=127.0.0.1:7891;socks=127.0.0.1:7892")
-                .unwrap(),
+            parse_proxy_url("socks5://127.0.0.1:7891").unwrap(),
             ProxyEndpoint::Socks5 {
                 host: "127.0.0.1".into(),
-                port: 7892,
+                port: 7891,
                 username: None,
                 password: None,
             }
         );
-
         assert_eq!(
-            parse_windows_proxy_server("https=127.0.0.1:8443;http=127.0.0.1:8080").unwrap(),
-            ProxyEndpoint::HttpConnect {
-                host: "127.0.0.1".into(),
-                port: 8443,
-                username: None,
-                password: None,
-            }
-        );
-    }
-
-    #[test]
-    fn parses_custom_and_env_schemes_and_rejects_malformed_urls() {
-        assert_eq!(
-            parse_proxy_url("socks5://user:pass@127.0.0.1:1080/").unwrap(),
-            ProxyEndpoint::Socks5 {
-                host: "127.0.0.1".into(),
-                port: 1080,
-                username: Some("user".into()),
-                password: Some(Zeroizing::new("pass".into())),
-            }
-        );
-        assert_eq!(
-            parse_proxy_url("socks://[::1]:1080").unwrap(),
-            ProxyEndpoint::Socks5 {
-                host: "::1".into(),
-                port: 1080,
-                username: None,
-                password: None,
-            }
-        );
-        // http:// 与 https:// 均映射为 HttpConnect（由本地回环中继转发，无需引入额外 TLS 代理库）
-        assert_eq!(
-            parse_proxy_url("http://alice:pw@127.0.0.1:7890").unwrap(),
+            parse_proxy_url("127.0.0.1:7890").unwrap(),
             ProxyEndpoint::HttpConnect {
                 host: "127.0.0.1".into(),
                 port: 7890,
-                username: Some("alice".into()),
-                password: Some(Zeroizing::new("pw".into())),
+                username: None,
+                password: None,
             }
         );
         assert_eq!(
-            parse_proxy_url("https://bob:secret@proxy.example.com:8443").unwrap(),
-            ProxyEndpoint::HttpConnect {
-                host: "proxy.example.com".into(),
-                port: 8443,
-                username: Some("bob".into()),
-                password: Some(Zeroizing::new("secret".into())),
-            }
-        );
-
-        let err_socks4 = parse_proxy_url("socks4://127.0.0.1:1080").unwrap_err();
-        assert!(matches!(err_socks4, AppError::ProxyConfig(_)));
-
-        let invalid_cases = [
-            "",
-            "http://:8080",
-            "socks5://alice:secret@:1080",
-            "http://127.0.0.1:0",
-            "http://127.0.0.1",
-            "http://127.0.0.1:8080/nonempty",
-            "http://127.0.0.1:8080?q=1",
-            "http://alice:pw%0d%0a@127.0.0.1:8080",
-            "http://alice:pw\r\n@127.0.0.1:8080",
-        ];
-        for bad in invalid_cases {
-            let err = parse_proxy_url(bad).unwrap_err();
-            assert!(matches!(err, AppError::ProxyConfig(_)), "expected ProxyConfig for {bad:?}");
-            assert!(!err.to_string().contains("secret"), "error leaked credential: {err}");
-            assert!(!err.to_string().contains("alice"), "error leaked username: {err}");
-        }
-    }
-
-    #[test]
-    fn evaluates_proxy_override_and_pac_directives() {
-        assert!(!should_bypass_proxy(Some("<local>;localhost;127.*;10.*;192.168.*;172.16.*")));
-        assert!(should_bypass_proxy(Some("<local>;*")));
-        assert!(should_bypass_proxy(Some("149.154.*")));
-
-        assert_eq!(
-            parse_pac_directive("DIRECT; PROXY 127.0.0.1:7890").unwrap(),
-            None
-        );
-        assert_eq!(
-            parse_pac_directive("PROXY 127.0.0.1:7890; DIRECT").unwrap(),
-            Some(ProxyEndpoint::HttpConnect {
+            parse_windows_proxy_server("http=127.0.0.1:7890;socks=127.0.0.1:7891").unwrap(),
+            ProxyEndpoint::Socks5 {
                 host: "127.0.0.1".into(),
-                port: 7890,
+                port: 7891,
                 username: None,
                 password: None,
-            })
-        );
-        assert_eq!(
-            parse_pac_directive("SOCKS5 [::1]:10808; DIRECT").unwrap(),
-            Some(ProxyEndpoint::Socks5 {
-                host: "::1".into(),
-                port: 10808,
-                username: None,
-                password: None,
-            })
-        );
-
-        let pac_script = r#"
-            // 示例 PAC 脚本文件
-            /* PROXY 10.0.0.1:9999 */
-            function FindProxyForURL(url, host) {
-                if (isPlainHostName(host)) return "DIRECT";
-                return "PROXY 127.0.0.1:7890; DIRECT";
             }
-        "#;
-        assert_eq!(
-            extract_simple_pac_directives(pac_script).as_deref(),
-            Some("PROXY 127.0.0.1:7890; DIRECT")
         );
-
-        assert!(validate_http_connect_response(b"HTTP/1.1 200 Connection Established\r\n\r\n", "127.0.0.1:7890").is_ok());
-        let err_407 = validate_http_connect_response(
-            b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n",
-            "127.0.0.1:7890",
-        )
-        .unwrap_err();
-        assert!(matches!(err_407, AppError::ProxyConfig(m) if m.contains("407")));
+        assert!(parse_proxy_url("ftp://127.0.0.1:21").is_err());
+        assert!(parse_proxy_url("").is_err());
     }
 
     #[tokio::test]
-    async fn resolves_direct_system_override_pac_and_env_without_credential_leaks() {
-        let cancel = CancellationToken::new();
-
-        // Direct 模式忽略系统代理与环境变量代理
-        let reader_with_all: Arc<dyn SystemProxyReader> = Arc::new(MockSystemProxyReader {
-            wininet: Some(RawSystemProxySettings {
-                proxy_enable: true,
-                proxy_server: Some("127.0.0.1:7890".into()),
-                ..Default::default()
-            }),
-            env_proxy: Some("socks5://alice:secret@127.0.0.1:1080".into()),
-            ..Default::default()
+    async fn loopback_http_relay_forwards_socks5_traffic_to_http_connect() {
+        let echo = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            let (mut s, _) = echo.accept().await.unwrap();
+            let mut buf = [0u8; 4];
+            s.read_exact(&mut buf).await.unwrap();
+            s.write_all(&buf).await.unwrap();
         });
-        let direct = resolve_proxy_with_reader(
+
+        let http_proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let proxy_addr = http_proxy.local_addr().unwrap();
+        let proxy_task = tokio::spawn(async move {
+            let (mut s, _) = http_proxy.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let n = s.read(&mut buf).await.unwrap();
+            let req = std::str::from_utf8(&buf[..n]).unwrap();
+            let target = req.lines().next().unwrap().split_whitespace().nth(1).unwrap();
+            let mut target_stream = TcpStream::connect(target).await.unwrap();
+            s.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await.unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut s, &mut target_stream).await;
+        });
+
+        let resolved = resolve_proxy(
             &ProxyConfig {
-                mode: ProxyMode::Direct,
-                custom_url: None,
+                mode: ProxyMode::Custom,
+                custom_url: Some(format!("http://{proxy_addr}")),
             },
-            Arc::clone(&reader_with_all),
-            &cancel,
+            &CancellationToken::new(),
         )
         .await
-        .expect("resolve direct");
-        assert_eq!(direct.proxy_url, None);
-        assert!(direct.relay_guard.is_none());
-        assert_eq!(direct.effective_label, "direct");
-
-        // 未启用系统代理（ProxyEnable=0）且无 PAC/环境变量时回退直连
-        let disabled_reader: Arc<dyn SystemProxyReader> = Arc::new(MockSystemProxyReader {
-            wininet: Some(RawSystemProxySettings {
-                proxy_enable: false,
-                proxy_server: Some("127.0.0.1:7890".into()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        });
-        let disabled = resolve_proxy_with_reader(
-            &ProxyConfig::default(),
-            disabled_reader,
-            &cancel,
-        )
-        .await
-        .expect("resolve ProxyEnable=0");
-        assert_eq!(disabled.proxy_url, None);
-        assert_eq!(disabled.effective_label, "direct");
-
-        // ProxyOverride=<local> 仍代理 Telegram 公网数据中心，而通配符 * 会绕过代理
-        let override_local: Arc<dyn SystemProxyReader> = Arc::new(MockSystemProxyReader {
-            wininet: Some(RawSystemProxySettings {
-                proxy_enable: true,
-                proxy_server: Some("socks=127.0.0.1:10808".into()),
-                proxy_override: Some("<local>;127.*;10.*".into()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        });
-        let local_res = resolve_proxy_with_reader(
-            &ProxyConfig::default(),
-            override_local,
-            &cancel,
-        )
-        .await
-        .expect("resolve <local>");
-        assert_eq!(local_res.proxy_url.as_deref(), Some("socks5://127.0.0.1:10808"));
-        assert_eq!(local_res.effective_label, "socks5://127.0.0.1:10808");
-
-        let override_star: Arc<dyn SystemProxyReader> = Arc::new(MockSystemProxyReader {
-            wininet: Some(RawSystemProxySettings {
-                proxy_enable: true,
-                proxy_server: Some("127.0.0.1:7890".into()),
-                proxy_override: Some("*".into()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        });
-        let star_res = resolve_proxy_with_reader(
-            &ProxyConfig::default(),
-            override_star,
-            &cancel,
-        )
-        .await
-        .expect("resolve *");
-        assert_eq!(star_res.proxy_url, None);
-        assert_eq!(star_res.effective_label, "direct");
-
-        // 环境变量回退代理在 effective_label 中必须脱敏凭据
-        let env_reader: Arc<dyn SystemProxyReader> = Arc::new(MockSystemProxyReader {
-            env_proxy: Some("socks5://alice:supersecret@127.0.0.1:1080".into()),
-            ..Default::default()
-        });
-        let env_res = resolve_proxy_with_reader(
-            &ProxyConfig::default(),
-            env_reader,
-            &cancel,
-        )
-        .await
-        .expect("resolve env");
-        assert_eq!(
-            env_res.proxy_url.as_deref(),
-            Some("socks5://alice:supersecret@127.0.0.1:1080")
-        );
-        assert_eq!(env_res.effective_label, "socks5://127.0.0.1:1080");
-        assert!(!format!("{env_res:?}").contains("supersecret"));
-
-        // 验证本地 file:// PAC 脚本解析
-        let tmp = tempfile::TempDir::new().expect("temp dir");
-        let pac_path = tmp.path().join("rules.pac");
-        std::fs::write(
-            &pac_path,
-            r#"function FindProxyForURL(url, host) { return "SOCKS5 127.0.0.1:10809; DIRECT"; }"#,
-        )
         .unwrap();
-        let file_url = format!(
-            "file:///{}",
-            pac_path.to_string_lossy().replace('\\', "/")
-        );
-        let pac_reader: Arc<dyn SystemProxyReader> = Arc::new(MockSystemProxyReader {
-            wininet: Some(RawSystemProxySettings {
-                proxy_enable: false,
-                auto_config_url: Some(file_url),
-                ..Default::default()
-            }),
-            ..Default::default()
-        });
-        let pac_res = resolve_proxy_with_reader(
-            &ProxyConfig::default(),
-            pac_reader,
-            &cancel,
-        )
-        .await
-        .expect("resolve file PAC");
-        assert_eq!(pac_res.proxy_url.as_deref(), Some("socks5://127.0.0.1:10809"));
-    }
 
-    #[tokio::test]
-    async fn e2e_loopback_socks5_to_http_connect_relay_handles_auth_targets_trailing_and_drop() {
-        let mock_proxy = TcpListener::bind("127.0.0.1:0").await.expect("bind mock proxy");
-        let mock_addr = mock_proxy.local_addr().unwrap();
+        let local_port = Url::parse(resolved.proxy_url.as_deref().unwrap())
+            .unwrap()
+            .port()
+            .unwrap();
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, local_port)).await.unwrap();
+        // SOCKS5 无认证握手 + IPv4 CONNECT
+        client.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut greet = [0u8; 2];
+        client.read_exact(&mut greet).await.unwrap();
+        assert_eq!(greet, [0x05, 0x00]);
 
-        let captured_requests = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
-        let captured_clone = Arc::clone(&captured_requests);
+        let mut req = vec![0x05, 0x01, 0x00, 0x01];
+        req.extend_from_slice(&Ipv4Addr::LOCALHOST.octets());
+        req.extend_from_slice(&echo_addr.port().to_be_bytes());
+        client.write_all(&req).await.unwrap();
+        let mut rep = [0u8; 10];
+        client.read_exact(&mut rep).await.unwrap();
+        assert_eq!(rep[1], 0x00);
 
-        let server_task = tokio::spawn(async move {
-            loop {
-                let Ok((mut conn, _)) = mock_proxy.accept().await else {
-                    break;
-                };
-                let captured_inner = Arc::clone(&captured_clone);
-                tokio::spawn(async move {
-                    let mut reader = BufReader::new(&mut conn);
-                    let mut request_line = String::new();
-                    if reader.read_line(&mut request_line).await.unwrap_or(0) == 0 {
-                        return;
-                    }
-                    let mut auth_header = None;
-                    loop {
-                        let mut line = String::new();
-                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
-                            return;
-                        }
-                        if line == "\r\n" {
-                            break;
-                        }
-                        if let Some((k, v)) = line.split_once(':')
-                            && k.trim().eq_ignore_ascii_case("Proxy-Authorization")
-                        {
-                            auth_header = Some(v.trim().to_string());
-                        }
-                    }
-                    let target = request_line
-                        .split_whitespace()
-                        .nth(1)
-                        .unwrap_or("")
-                        .to_string();
-                    captured_inner
-                        .lock()
-                        .unwrap()
-                        .push((target.clone(), auth_header));
+        client.write_all(b"PING").await.unwrap();
+        let mut out = [0u8; 4];
+        client.read_exact(&mut out).await.unwrap();
+        assert_eq!(&out, b"PING");
 
-                    // 在同一包中发送 HTTP/1.1 200 与紧随其后的首包流水线载荷
-                    let inner = reader.into_inner();
-                    let _ = inner
-                        .write_all(b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: mock\r\n\r\nPIPELINED:")
-                        .await;
-                    let _ = inner.flush().await;
-
-                    // 将后续双向载荷附加 "ECHO:" 前缀回显
-                    let mut buf = [0u8; 64];
-                    if let Ok(n) = inner.read(&mut buf).await
-                        && n > 0
-                    {
-                        let _ = inner.write_all(&buf[..n]).await;
-                        let _ = inner.flush().await;
-                    }
-                });
-            }
-        });
-
-        let cancel = CancellationToken::new();
-        let config = ProxyConfig {
-            mode: ProxyMode::Custom,
-            custom_url: Some(format!("http://alice:s3cr3t@{mock_addr}")),
-        };
-        let resolved = resolve_proxy(&config, &cancel).await.expect("start relay");
-        assert_eq!(resolved.effective_label, format!("http://{mock_addr}"));
-        assert!(!resolved.effective_label.contains("alice"));
-        assert!(!resolved.effective_label.contains("s3cr3t"));
-
-        let relay_url = resolved.proxy_url.as_deref().expect("relay proxy url");
-        let parsed = parse_proxy_url(relay_url).expect("parse relay url");
-        let (relay_addr, relay_user, relay_pass) = match parsed {
-            ProxyEndpoint::Socks5 {
-                host,
-                port,
-                username: Some(u),
-                password: Some(p),
-            } => (format!("{host}:{port}"), u, p),
-            other => panic!("expected authenticated socks5 relay, got {other:?}"),
-        };
-        assert_eq!(relay_user.len(), RELAY_CREDENTIAL_LEN);
-        assert_eq!(relay_pass.len(), RELAY_CREDENTIAL_LEN);
-        assert!(relay_user.chars().all(|c| c.is_ascii_alphanumeric()));
-        assert!(relay_pass.chars().all(|c| c.is_ascii_alphanumeric()));
-
-        // 1. 无认证握手必须被拒绝
-        let no_auth_err = Socks5Stream::connect(relay_addr.as_str(), ("149.154.167.50", 443))
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(no_auth_err, SocksError::NoAcceptableAuthMethods),
-            "expected NoAcceptableAuthMethods, got {no_auth_err:?}"
-        );
-
-        // 2. 错误用户名密码必须被拒绝
-        let wrong_auth_err = Socks5Stream::connect_with_password(
-            relay_addr.as_str(),
-            ("149.154.167.50", 443),
-            &relay_user,
-            "wrong_password",
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(wrong_auth_err, SocksError::PasswordAuthFailure(_)),
-            "expected PasswordAuthFailure, got {wrong_auth_err:?}"
-        );
-
-        // 3. 正确凭据在 IPv4、域名、IPv6 下完成流水线粘包与双向转发
-        let targets: [(&str, u16, &str); 3] = [
-            ("149.154.167.50", 443, "149.154.167.50:443"),
-            ("venus.web.telegram.org", 443, "venus.web.telegram.org:443"),
-            ("2001:67c:4e8:f004::a", 443, "[2001:67c:4e8:f004::a]:443"),
-        ];
-
-        for (host, port, expected_authority) in targets {
-            let mut stream = Socks5Stream::connect_with_password(
-                relay_addr.as_str(),
-                (host, port),
-                &relay_user,
-                relay_pass.as_str(),
-            )
-            .await
-            .unwrap_or_else(|e| panic!("connect for {host}:{port} failed: {e}"));
-
-            let mut pipelined = [0u8; 10];
-            stream
-                .read_exact(&mut pipelined)
-                .await
-                .expect("read preserved pipelined trailing bytes");
-            assert_eq!(&pipelined, b"PIPELINED:");
-
-            stream.write_all(b"HELLO_MT").await.expect("write payload");
-            stream.flush().await.unwrap();
-            let mut echo = [0u8; 8];
-            stream.read_exact(&mut echo).await.expect("read echo");
-            assert_eq!(&echo, b"HELLO_MT");
-
-            let reqs = captured_requests.lock().unwrap();
-            let last = reqs.last().expect("captured CONNECT request");
-            assert_eq!(last.0, expected_authority);
-            assert_eq!(
-                last.1.as_deref(),
-                Some("Basic YWxpY2U6czNjcjN0") // "alice:s3cr3t" 的 Base64 编码
-            );
-        }
-
-        // 4. 释放 LoopbackTunnelGuard 后本地中继应立即关闭
         drop(resolved);
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        let post_drop = Socks5Stream::connect_with_password(
-            relay_addr.as_str(),
-            ("149.154.167.50", 443),
-            &relay_user,
-            relay_pass.as_str(),
-        )
-        .await;
-        assert!(post_drop.is_err(), "relay must stop accepting after guard drop");
-
-        server_task.abort();
-    }
-
-    #[tokio::test]
-    async fn https_custom_url_maps_to_http_connect_and_reports_clear_error_on_tls_bytes() {
-        let tls_like_server = TcpListener::bind("127.0.0.1:0").await.expect("bind mock tls");
-        let tls_addr = tls_like_server.local_addr().unwrap();
-        let server_task = tokio::spawn(async move {
-            if let Ok((mut conn, _)) = tls_like_server.accept().await {
-                let mut tmp = [0u8; 1024];
-                let _ = conn.read(&mut tmp).await;
-                // 模拟上游返回 TLS 告警/握手二进制记录（非 HTTP/1.x 响应）
-                let _ = conn.write_all(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28]).await;
-                let _ = conn.flush().await;
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        });
-
-        let cancel = CancellationToken::new();
-        let resolved = resolve_proxy(
-            &ProxyConfig {
-                mode: ProxyMode::Custom,
-                custom_url: Some(format!("https://alice:secret@{tls_addr}")),
-            },
-            &cancel,
-        )
-        .await
-        .expect("https:// maps to HttpConnect loopback relay");
-
-        let parsed = parse_proxy_url(resolved.proxy_url.as_deref().unwrap()).unwrap();
-        let (relay_addr, u, p) = match parsed {
-            ProxyEndpoint::Socks5 {
-                host,
-                port,
-                username: Some(u),
-                password: Some(p),
-            } => (format!("{host}:{port}"), u, p),
-            other => panic!("unexpected endpoint: {other:?}"),
-        };
-
-        let res = Socks5Stream::connect_with_password(
-            relay_addr.as_str(),
-            ("149.154.167.50", 443),
-            &u,
-            p.as_str(),
-        )
-        .await;
-        assert!(res.is_err(), "TLS server response must fail SOCKS5 CONNECT");
-
-        let recorded = resolved
-            .relay_guard
-            .as_ref()
-            .and_then(LoopbackTunnelGuard::last_error)
-            .expect("guard should capture non-HTTP TLS error");
-        assert!(
-            recorded.contains("非 HTTP/1.x") && recorded.contains("TLS-to-proxy"),
-            "unexpected error detail: {recorded}"
-        );
-        assert!(!recorded.contains("alice") && !recorded.contains("secret"));
-
-        server_task.abort();
-    }
-
-    #[tokio::test]
-    async fn fragmented_http_connect_responses_succeed_and_clear_prior_last_error() {
-        let mock_proxy = TcpListener::bind("127.0.0.1:0").await.expect("bind mock proxy");
-        let mock_addr = mock_proxy.local_addr().unwrap();
-
-        let mode_counter = Arc::new(Mutex::new(0usize));
-        let mode_clone = Arc::clone(&mode_counter);
-
-        let server_task = tokio::spawn(async move {
-            loop {
-                let Ok((mut conn, _)) = mock_proxy.accept().await else {
-                    break;
-                };
-                let step = {
-                    let mut g = mode_clone.lock().unwrap();
-                    let cur = *g;
-                    *g += 1;
-                    cur
-                };
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 1024];
-                    let _ = conn.read(&mut buf).await;
-                    match step {
-                        // 第 1 次请求返回 407，验证写入 LoopbackTunnelGuard::last_error
-                        0 => {
-                            let _ = conn
-                                .write_all(b"HTTP/1.1 407 Proxy Auth Required\r\n\r\n")
-                                .await;
-                            let _ = conn.flush().await;
-                        }
-                        // 第 2 次请求按单字节拆包发送响应
-                        1 => {
-                            let payload = b"HTTP/1.1 200 Connection Established\r\n\r\nBANNER";
-                            for byte in payload {
-                                let _ = conn.write_all(&[*byte]).await;
-                                let _ = conn.flush().await;
-                                tokio::time::sleep(Duration::from_millis(2)).await;
-                            }
-                        }
-                        // 第 3 次请求先发 5 字节 "HTTP/"，再发剩余响应头与流水线载荷
-                        _ => {
-                            let _ = conn.write_all(b"HTTP/").await;
-                            let _ = conn.flush().await;
-                            tokio::time::sleep(Duration::from_millis(10)).await;
-                            let _ = conn
-                                .write_all(b"1.1 200 Connection Established\r\n\r\nPIPE5")
-                                .await;
-                            let _ = conn.flush().await;
-                        }
-                    }
-                });
-            }
-        });
-
-        let cancel = CancellationToken::new();
-        let resolved = resolve_proxy(
-            &ProxyConfig {
-                mode: ProxyMode::Custom,
-                custom_url: Some(format!("http://127.0.0.1:{}", mock_addr.port())),
-            },
-            &cancel,
-        )
-        .await
-        .expect("start relay");
-
-        let ProxyEndpoint::Socks5 {
-            host,
-            port,
-            username: Some(relay_user),
-            password: Some(relay_pass),
-        } = parse_proxy_url(resolved.proxy_url.as_deref().unwrap()).unwrap()
-        else {
-            panic!("expected socks5 relay");
-        };
-        let relay_addr = format!("{host}:{port}");
-
-        // 1. 触发 407 鉴权拒绝以写入 last_error
-        let err_407 = Socks5Stream::connect_with_password(
-            relay_addr.as_str(),
-            ("149.154.167.50", 443),
-            &relay_user,
-            relay_pass.as_str(),
-        )
-        .await;
-        assert!(err_407.is_err());
-        assert!(
-            resolved
-                .relay_guard
-                .as_ref()
-                .and_then(LoopbackTunnelGuard::last_error)
-                .is_some_and(|m| m.contains("407"))
-        );
-
-        // 2. 单字节分片 HTTP CONNECT 响应成功并清空 last_error
-        let mut s1 = Socks5Stream::connect_with_password(
-            relay_addr.as_str(),
-            ("149.154.167.50", 443),
-            &relay_user,
-            relay_pass.as_str(),
-        )
-        .await
-        .expect("byte-by-byte fragmented HTTP CONNECT must succeed");
-        let mut banner = [0u8; 6];
-        s1.read_exact(&mut banner).await.expect("read BANNER");
-        assert_eq!(&banner, b"BANNER");
-        assert_eq!(
-            resolved
-                .relay_guard
-                .as_ref()
-                .and_then(LoopbackTunnelGuard::last_error),
-            None,
-            "successful handshake must clear prior last_error"
-        );
-
-        // 3. 5 字节分片（"HTTP/"）响应与流水线载荷正常透传
-        let mut s2 = Socks5Stream::connect_with_password(
-            relay_addr.as_str(),
-            ("149.154.167.50", 443),
-            &relay_user,
-            relay_pass.as_str(),
-        )
-        .await
-        .expect("5-byte fragmented HTTP/ CONNECT must succeed");
-        let mut pipe5 = [0u8; 5];
-        s2.read_exact(&mut pipe5).await.expect("read PIPE5");
-        assert_eq!(&pipe5, b"PIPE5");
-
-        server_task.abort();
-    }
-
-    #[test]
-    fn parse_proxy_url_never_leaks_pre_scheme_credentials_and_handles_empty_username() {
-        use crate::error::UiError;
-
-        let leak_inputs = [
-            "alice:secret@127.0.0.1:8080/http://x",
-            "*/ pass_secret_fuzz'[2001:db8::1]socks=https://127.0.0.1socks5://",
-        ];
-        for raw in leak_inputs {
-            let err = parse_proxy_url(raw).unwrap_err();
-            let ui_err = UiError::from(err);
-            let rendered = ui_err.to_string().to_ascii_lowercase();
-            assert!(
-                !rendered.contains("secret"),
-                "UiError leaked secret for {raw:?}: {rendered}"
-            );
-            assert!(
-                !rendered.contains("alice"),
-                "UiError leaked username for {raw:?}: {rendered}"
-            );
-        }
-
-        // 合法的未知协议头（<=16 个安全字符）可在错误中保留协议名便于排查
-        let err_ftp = parse_proxy_url("ftp://127.0.0.1:21").unwrap_err();
-        assert!(err_ftp.to_string().contains("'ftp'"));
-
-        // 空用户名搭配非空密码：
-        // - socks5://:pass@host:port 必须拒绝（绝不静默丢弃密码）
-        let err_socks5_empty_user =
-            parse_proxy_url("socks5://:pass@127.0.0.1:1080").unwrap_err();
-        assert!(
-            matches!(err_socks5_empty_user, AppError::ProxyConfig(ref m) if m.contains("非空用户名"))
-        );
-        let manual_socks5_bad = ProxyEndpoint::Socks5 {
-            host: "127.0.0.1".into(),
-            port: 1080,
-            username: None,
-            password: Some(Zeroizing::new("pass".into())),
-        };
-        assert!(manual_socks5_bad.to_socks5_url().is_err());
-
-        // - http://:token@host:port 保留空用户名 Some("")，使 Proxy-Authorization 发送 Basic :token
-        let http_empty_user = parse_proxy_url("http://:token@127.0.0.1:8080").unwrap();
-        assert_eq!(
-            http_empty_user,
-            ProxyEndpoint::HttpConnect {
-                host: "127.0.0.1".into(),
-                port: 8080,
-                username: Some(String::new()),
-                password: Some(Zeroizing::new("token".into())),
-            }
-        );
-
-        // parse_host_port 拒绝含 '=' 的主机，而 parse_pac_directive 正确处理 proto=host:port 条目
-        assert!(parse_host_port("http=127.0.0.1:7890").is_err());
-        assert_eq!(
-            parse_pac_directive("PROXY http=127.0.0.1:7890; DIRECT").unwrap(),
-            Some(ProxyEndpoint::HttpConnect {
-                host: "127.0.0.1".into(),
-                port: 7890,
-                username: None,
-                password: None,
-            })
-        );
-        assert_eq!(
-            parse_pac_directive("socks=127.0.0.1:10808").unwrap(),
-            Some(ProxyEndpoint::Socks5 {
-                host: "127.0.0.1".into(),
-                port: 10808,
-                username: None,
-                password: None,
-            })
-        );
-        assert_eq!(
-            parse_pac_directive("https=127.0.0.1:8443").unwrap(),
-            Some(ProxyEndpoint::HttpConnect {
-                host: "127.0.0.1".into(),
-                port: 8443,
-                username: None,
-                password: None,
-            })
-        );
-    }
-
-    #[tokio::test]
-    async fn socks5_relay_rejects_control_bytes_port_zero_and_sends_empty_user_basic_auth() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let mock_proxy = TcpListener::bind("127.0.0.1:0").await.expect("bind mock proxy");
-        let mock_addr = mock_proxy.local_addr().unwrap();
-        let upstream_hits = Arc::new(AtomicUsize::new(0));
-        let hits_clone = Arc::clone(&upstream_hits);
-        let auth_seen = Arc::new(Mutex::new(None::<String>));
-        let auth_clone = Arc::clone(&auth_seen);
-
-        let server_task = tokio::spawn(async move {
-            loop {
-                let Ok((mut conn, _)) = mock_proxy.accept().await else {
-                    break;
-                };
-                hits_clone.fetch_add(1, Ordering::SeqCst);
-                let auth_inner = Arc::clone(&auth_clone);
-                tokio::spawn(async move {
-                    let mut reader = BufReader::new(&mut conn);
-                    let mut line = String::new();
-                    while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
-                        if line == "\r\n" {
-                            break;
-                        }
-                        if let Some((k, v)) = line.split_once(':')
-                            && k.trim().eq_ignore_ascii_case("Proxy-Authorization")
-                        {
-                            *auth_inner.lock().unwrap() = Some(v.trim().to_string());
-                        }
-                        line.clear();
-                    }
-                    let inner = reader.into_inner();
-                    let _ = inner
-                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\nOK")
-                        .await;
-                    let _ = inner.flush().await;
-                });
-            }
-        });
-
-        let cancel = CancellationToken::new();
-        let resolved = resolve_proxy(
-            &ProxyConfig {
-                mode: ProxyMode::Custom,
-                custom_url: Some(format!("http://:token@{mock_addr}")),
-            },
-            &cancel,
-        )
-        .await
-        .expect("start relay with empty-user token");
-
-        let ProxyEndpoint::Socks5 {
-            host,
-            port,
-            username: Some(relay_user),
-            password: Some(relay_pass),
-        } = parse_proxy_url(resolved.proxy_url.as_deref().unwrap()).unwrap()
-        else {
-            panic!("expected socks5 relay");
-        };
-        let relay_addr = format!("{host}:{port}");
-
-        // 1. 含 ESC（\x1b）控制字符的目标域名必须在连接上游前被拦截
-        let err_esc = Socks5Stream::connect_with_password(
-            relay_addr.as_str(),
-            ("evil.com\x1b[31m", 443),
-            &relay_user,
-            relay_pass.as_str(),
-        )
-        .await;
-        assert!(err_esc.is_err());
-        assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
-
-        // 2. IPv4、域名、IPv6 下 port == 0 必须在连接上游前被拦截
-        for target in [
-            ("149.154.167.50", 0u16),
-            ("venus.web.telegram.org", 0u16),
-            ("2001:67c:4e8:f004::a", 0u16),
-        ] {
-            let err_p0 = Socks5Stream::connect_with_password(
-                relay_addr.as_str(),
-                target,
-                &relay_user,
-                relay_pass.as_str(),
-            )
-            .await;
-            assert!(err_p0.is_err(), "port == 0 should be rejected for {target:?}");
-        }
-        assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
-
-        // 3. 合法 CONNECT 保留空用户名与令牌并编码为 Basic :token（OnRva2Vu）
-        let mut s = Socks5Stream::connect_with_password(
-            relay_addr.as_str(),
-            ("149.154.167.50", 443),
-            &relay_user,
-            relay_pass.as_str(),
-        )
-        .await
-        .expect("valid connect with Basic :token");
-        let mut ok = [0u8; 2];
-        s.read_exact(&mut ok).await.unwrap();
-        assert_eq!(&ok, b"OK");
-        assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            auth_seen.lock().unwrap().as_deref(),
-            Some("Basic OnRva2Vu") // ":token" 的 Base64 编码
-        );
-
-        server_task.abort();
+        let _ = tokio::join!(echo_task, proxy_task);
     }
 }

@@ -24,10 +24,8 @@ pub use exporter::{
     is_complete_file_on_disk, should_download_media,
 };
 pub use proxy::{
-    LoopbackTunnelGuard, ProxyEndpoint, RawSystemProxySettings, ResolvedProxy, SystemProxyReader,
-    WindowsSystemProxyReader, extract_simple_pac_directives, parse_pac_directive, parse_proxy_url,
-    parse_windows_proxy_server, resolve_proxy, resolve_proxy_with_reader, should_bypass_proxy,
-    validate_http_connect_response,
+    LoopbackTunnelGuard, ProxyEndpoint, ResolvedProxy, parse_proxy_url, parse_windows_proxy_server,
+    resolve_proxy,
 };
 pub use tdata_bridge::{
     PasscodeVault, TELEGRAM_DESKTOP_API_ID, TdataAccountSession, TdataInspection,

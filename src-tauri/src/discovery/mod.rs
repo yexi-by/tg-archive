@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf, Prefix};
 
 use crate::models::ClientWithAccounts;
 
-pub use lnk::{ParsedShortcut, parse_lnk_bytes, parse_lnk_file, split_windows_command_line};
+pub use lnk::{ParsedShortcut, parse_lnk_file, split_windows_command_line};
 pub use process_guard::{
     AcquireOptions, ClientSessionLease, ProcessGuard, ProcessGuardConfig, ProcessInspector,
     ProcessLauncher, RelaunchSpec, StdProcessLauncher, SysinfoProcessInspector, Win32WindowCloser,

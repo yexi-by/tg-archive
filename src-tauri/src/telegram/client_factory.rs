@@ -9,7 +9,7 @@ use grammers_mtsender::{AutoSleep, ConnectionParams, InvocationError, SenderPool
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::error::{AppError, AppResult, sanitize_error_message};
+use crate::error::{AppError, AppResult};
 use crate::models::{AccountSlot, ProxyConfig};
 
 use super::proxy::{self, LoopbackTunnelGuard};
@@ -84,7 +84,7 @@ impl TelegramSessionHandle {
         if let Some(proxy_err) = self.last_relay_error() {
             return AppError::ProxyConfig(proxy_err);
         }
-        AppError::Telegram(sanitize_error_message(&err.to_string()))
+        AppError::Telegram(err.to_string())
     }
 
     pub async fn shutdown(self) {
@@ -196,7 +196,7 @@ pub async fn connect_account_session_with_vault(
     connect_account_session(
         client_id,
         tdata_path,
-        passcode.as_deref().map(String::as_str),
+        passcode.as_deref(),
         target_user_id,
         opts,
         cancel,

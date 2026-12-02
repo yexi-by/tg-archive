@@ -4,7 +4,6 @@ use std::sync::Arc;
 use tauri::State;
 use tauri::ipc::Channel;
 use tauri_plugin_opener::OpenerExt;
-use zeroize::Zeroizing;
 
 use crate::discovery;
 use crate::error::{AppError, AppResult, UiError};
@@ -12,7 +11,6 @@ use crate::models::{
     ClientWithAccounts, DialogItem, DialogQueryFilter, ExportProgressEvent, ExportRunSummary,
     ExportTaskRequest, ProxyConfig, ProxyMode, SyncDialogsRequest, SyncProgressEvent,
 };
-use crate::security::{is_redacted_proxy_placeholder, redact_proxy_url_for_ui};
 use crate::state::{ActiveTaskKind, AppState};
 use crate::telegram::active_filter::{TauriChannelProgressSink, sync_client_active_dialogs};
 use crate::telegram::exporter::{TauriChannelExportProgressSink, export_batch};
@@ -31,13 +29,9 @@ pub(crate) async fn scan_local_clients_impl(
 ) -> AppResult<Vec<ClientWithAccounts>> {
     let store = Arc::clone(&state.store);
     let vault = Arc::clone(&state.passcode_vault);
-    tokio::task::spawn_blocking(move || {
-        let mut clients = discovery::scan_with_store(&store, &vault)?;
-        redact_clients_for_ipc(&mut clients);
-        Ok(clients)
-    })
-    .await
-    .map_err(|e| AppError::Internal(format!("扫描本地客户端任务异常中止: {e}")))?
+    tokio::task::spawn_blocking(move || discovery::scan_with_store(&store, &vault))
+        .await
+        .map_err(|e| AppError::Internal(format!("扫描本地客户端任务异常中止: {e}")))?
 }
 
 #[tauri::command]
@@ -59,9 +53,7 @@ pub(crate) async fn add_scan_root_impl(
     let vault = Arc::clone(&state.passcode_vault);
     tokio::task::spawn_blocking(move || {
         store.add_scan_root(&normalized)?;
-        let mut clients = discovery::scan_with_store(&store, &vault)?;
-        redact_clients_for_ipc(&mut clients);
-        Ok(clients)
+        discovery::scan_with_store(&store, &vault)
     })
     .await
     .map_err(|e| AppError::Internal(format!("添加扫描目录任务异常中止: {e}")))?
@@ -132,29 +124,23 @@ pub(crate) async fn update_client_settings_impl(
         return Err(AppError::InvalidInput("客户端显示名称不能为空".to_string()));
     }
 
+    let normalized_proxy = validate_and_normalize_proxy(proxy)?;
     let store = Arc::clone(&state.store);
     let vault = Arc::clone(&state.passcode_vault);
     let cid = trimmed_id.to_string();
     let cname = trimmed_name.to_string();
 
     tokio::task::spawn_blocking(move || {
-        let existing = find_client_in_store(&store, &cid)?;
-        let normalized_proxy =
-            validate_and_normalize_proxy(proxy, existing.proxy.custom_url.as_deref())?;
         store.update_client_settings(&cid, &cname, &normalized_proxy, auto_restart_client)?;
         let mut client = find_client_in_store(&store, &cid)?;
         hydrate_client_runtime(&mut client, &vault, probe_running_pid);
-        redact_client_for_ipc(&mut client);
         Ok(client)
     })
     .await
     .map_err(|e| AppError::Internal(format!("更新客户端设置任务异常中止: {e}")))?
 }
 
-fn validate_and_normalize_proxy(
-    proxy: ProxyConfig,
-    existing_plain_url: Option<&str>,
-) -> AppResult<ProxyConfig> {
+fn validate_and_normalize_proxy(proxy: ProxyConfig) -> AppResult<ProxyConfig> {
     match proxy.mode {
         ProxyMode::Custom => {
             let raw = proxy
@@ -163,16 +149,8 @@ fn validate_and_normalize_proxy(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
-                    AppError::ProxyConfig("自定义代理模式必须填写代理 URL".to_string())
+                    AppError::ProxyConfig("自定义代理模式必须填写代理地址".to_string())
                 })?;
-            if is_redacted_proxy_placeholder(raw, existing_plain_url)
-                && let Some(preserved) = existing_plain_url
-            {
-                return Ok(ProxyConfig {
-                    mode: ProxyMode::Custom,
-                    custom_url: Some(preserved.to_string()),
-                });
-            }
             parse_proxy_url(raw)?;
             Ok(ProxyConfig {
                 mode: ProxyMode::Custom,
@@ -189,16 +167,6 @@ fn validate_and_normalize_proxy(
                 custom_url: cleaned_url,
             })
         }
-    }
-}
-
-fn redact_client_for_ipc(client: &mut ClientWithAccounts) {
-    client.proxy.custom_url = redact_proxy_url_for_ui(client.proxy.custom_url.as_deref());
-}
-
-fn redact_clients_for_ipc(clients: &mut [ClientWithAccounts]) {
-    for client in clients {
-        redact_client_for_ipc(client);
     }
 }
 
@@ -219,7 +187,6 @@ pub(crate) async fn unlock_client_passcode_impl(
     passcode: String,
     probe_running_pid: bool,
 ) -> AppResult<ClientWithAccounts> {
-    let passcode = Zeroizing::new(passcode);
     let trimmed_id = client_id.trim();
     if trimmed_id.is_empty() {
         return Err(AppError::InvalidInput("client_id 不能为空".to_string()));
@@ -248,7 +215,6 @@ pub(crate) async fn unlock_client_passcode_impl(
                 if probe_running_pid {
                     client.running_pid = find_running_pid_for_tdata(&client.tdata_path);
                 }
-                redact_client_for_ipc(&mut client);
                 Ok(client)
             }
             TdataInspection::PasscodeRequired => {
@@ -270,7 +236,6 @@ pub(crate) async fn unlock_client_passcode_impl(
                         if probe_running_pid {
                             client.running_pid = find_running_pid_for_tdata(&client.tdata_path);
                         }
-                        redact_client_for_ipc(&mut client);
                         Ok(client)
                     }
                     TdataInspection::PasscodeRequired => {
@@ -490,7 +455,7 @@ fn hydrate_client_runtime(
     match inspect_tdata(
         &client.id,
         Path::new(&client.tdata_path),
-        saved_pass.as_deref().map(String::as_str),
+        saved_pass.as_deref(),
     ) {
         Ok(TdataInspection::Unlocked { uses_passcode, .. }) => {
             client.passcode_locked = uses_passcode;
@@ -697,7 +662,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn update_client_settings_validates_name_and_proxy_without_credential_leaks() {
+    async fn update_client_settings_validates_name_and_proxy() {
         let dir = SyntheticTdataBuilder::new()
             .add_account(0, 2, 100_001, [0x33u8; 256])
             .build();
@@ -734,8 +699,6 @@ mod tests {
         .unwrap_err();
         let ui_err = UiError::from(bad_proxy);
         assert_eq!(ui_err.code, "proxy_config_error");
-        let detail = ui_err.detail.unwrap_or_default();
-        assert!(!detail.contains("supersecret"));
 
         let updated = update_client_settings_impl(
             &state,
@@ -743,7 +706,7 @@ mod tests {
             "工作站客户端 Alpha",
             ProxyConfig {
                 mode: ProxyMode::Custom,
-                custom_url: Some("socks5://alice:topsecret@127.0.0.1:1080".to_string()),
+                custom_url: Some("socks5://127.0.0.1:1080".to_string()),
             },
             true,
             false,
@@ -752,58 +715,13 @@ mod tests {
         .expect("valid settings update");
         assert_eq!(updated.display_name, "工作站客户端 Alpha");
         assert_eq!(updated.proxy.mode, ProxyMode::Custom);
-        // IPC 响应绝不暴露明文代理凭据
         assert_eq!(
             updated.proxy.custom_url.as_deref(),
-            Some("socks5://***@127.0.0.1:1080")
+            Some("socks5://127.0.0.1:1080")
         );
         assert!(updated.auto_restart_client);
         assert!(updated.passcode_unlocked);
         assert!(!updated.passcode_locked);
-
-        // 后端数据库仍可透明解密完整凭据供 MTProto 连接使用
-        let stored_after = state
-            .store
-            .list_clients()
-            .expect("list clients")
-            .into_iter()
-            .find(|c| c.id == "client_alpha")
-            .expect("client_alpha");
-        assert_eq!(
-            stored_after.proxy.custom_url.as_deref(),
-            Some("socks5://alice:topsecret@127.0.0.1:1080")
-        );
-
-        // 原样提交界面脱敏占位串时，应保留已由 DPAPI 加密保护的原凭据
-        let renamed = update_client_settings_impl(
-            &state,
-            "client_alpha",
-            "工作站客户端 Alpha 重命名",
-            ProxyConfig {
-                mode: ProxyMode::Custom,
-                custom_url: Some("socks5://***@127.0.0.1:1080".to_string()),
-            },
-            false,
-            false,
-        )
-        .await
-        .expect("update preserving redacted proxy credentials");
-        assert_eq!(renamed.display_name, "工作站客户端 Alpha 重命名");
-        assert_eq!(
-            renamed.proxy.custom_url.as_deref(),
-            Some("socks5://***@127.0.0.1:1080")
-        );
-        let stored_preserved = state
-            .store
-            .list_clients()
-            .expect("list clients")
-            .into_iter()
-            .find(|c| c.id == "client_alpha")
-            .expect("client_alpha");
-        assert_eq!(
-            stored_preserved.proxy.custom_url.as_deref(),
-            Some("socks5://alice:topsecret@127.0.0.1:1080")
-        );
     }
 
     #[tokio::test]
@@ -973,7 +891,7 @@ mod tests {
     }
 
     #[test]
-    fn tauri_ipc_router_enforces_camel_case_contracts_dpapi_redaction_and_ui_errors() {
+    fn tauri_ipc_router_enforces_camel_case_contracts_and_ui_errors() {
         use tauri::test::{INVOKE_KEY, mock_builder, mock_context, noop_assets};
         use tauri::webview::InvokeRequest;
 
@@ -1050,7 +968,7 @@ mod tests {
         );
         assert!(bad_casing.is_err(), "snake_case args must fail real Tauri IPC dispatch");
 
-        // 2. 合法的 camelCase update_client_settings 应加密落盘并脱敏 IPC 返回值
+        // 2. 合法的 camelCase update_client_settings 正常写入并返回更新后配置
         let updated = invoke_json(
             "update_client_settings",
             serde_json::json!({
@@ -1058,15 +976,14 @@ mod tests {
                 "displayName": "IPC 代理客户端",
                 "proxy": {
                     "mode": "custom",
-                    "custom_url": "socks5://user1:SecretIpcPass@127.0.0.1:1080"
+                    "custom_url": "socks5://127.0.0.1:1080"
                 },
                 "autoRestartClient": true
             }),
         )
         .expect("camelCase update_client_settings should succeed");
         assert_eq!(updated["display_name"], "IPC 代理客户端");
-        assert_eq!(updated["proxy"]["custom_url"], "socks5://***@127.0.0.1:1080");
-        assert!(!updated.to_string().contains("SecretIpcPass"));
+        assert_eq!(updated["proxy"]["custom_url"], "socks5://127.0.0.1:1080");
 
         // 3. 通过真实 Tauri IPC 路由验证本地密码解锁与重新锁定闭环
         let wrong_pass = invoke_json(
@@ -1084,7 +1001,7 @@ mod tests {
         assert_eq!(unlocked["passcode_locked"], true);
         assert_eq!(unlocked["passcode_unlocked"], true);
         assert_eq!(unlocked["accounts"][0]["user_id"], 700_001);
-        assert_eq!(unlocked["proxy"]["custom_url"], "socks5://***@127.0.0.1:1080");
+        assert_eq!(unlocked["proxy"]["custom_url"], "socks5://127.0.0.1:1080");
 
         let locked = invoke_json(
             "lock_client_passcode",

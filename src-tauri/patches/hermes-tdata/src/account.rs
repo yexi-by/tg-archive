@@ -3,8 +3,6 @@
 use std::fmt;
 use std::net::Ipv4Addr;
 
-use zeroize::Zeroize;
-
 use crate::AUTH_KEY_SIZE;
 
 /// Telegram datacenter addresses (production)
@@ -26,12 +24,6 @@ pub struct Account {
     user_id: i64,
     /// Authorization key (256 bytes)
     auth_key: [u8; AUTH_KEY_SIZE],
-}
-
-impl Drop for Account {
-    fn drop(&mut self) {
-        self.auth_key.zeroize();
-    }
 }
 
 impl fmt::Debug for Account {

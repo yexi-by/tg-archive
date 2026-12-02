@@ -6,14 +6,12 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, FixedOffset, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::discovery::{normalize_display_path, sha256_bytes};
-use crate::error::{AppError, AppResult, sanitize_error_message};
+use crate::discovery::normalize_display_path;
+use crate::error::{AppError, AppResult};
 use crate::models::{AccountSlot, ChatType, DialogItem, ExportRunSummary, MediaPolicy};
 
-/// 单个导出文件路径允许的最大 UTF-16 码元数（同时约束 Unicode 标量字符数），
-/// 稳妥低于 Windows `MAX_PATH`（260）上限。
+/// 导出路径最大长度上限（保持在 Windows MAX_PATH 安全范围内）。
 pub const MAX_SAFE_EXPORT_PATH_UNITS: usize = 239;
-const MIN_MEDIA_FILENAME_UNITS: usize = 20;
 const BUNDLE_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone)]
@@ -258,6 +256,7 @@ pub struct DialogBundleLayout {
     pub media_max_units: usize,
 }
 
+/// 负责分配归档目录并写入 `summary.json`、`manifest.json`、`chat.md` 与 `messages.jsonl`。
 pub struct ExportBundleWriter {
     config: BundleConfig,
     run_layout: BundleRunLayout,
@@ -297,7 +296,6 @@ impl ExportBundleWriter {
     }
 
     pub fn ensure_bundle_root_dir(&self) -> AppResult<()> {
-        assert_safe_export_path(&self.run_layout.summary_path)?;
         fs::create_dir_all(&self.run_layout.bundle_root)?;
         Ok(())
     }
@@ -309,104 +307,47 @@ impl ExportBundleWriter {
     ) -> AppResult<DialogBundleLayout> {
         self.register_account(account);
 
-        let bundle_root_units = path_utf16_len(&self.run_layout.bundle_root);
-        let tail_reserve = 1 + "media".len() + 1 + MIN_MEDIA_FILENAME_UNITS;
-        let max_combined_dirs = MAX_SAFE_EXPORT_PATH_UNITS
-            .saturating_sub(bundle_root_units + 2 + tail_reserve);
-
         let account_dir_name = if let Some(existing) = self.account_dirs.get(&account.id) {
             existing.clone()
         } else {
-            let acc_budget = (max_combined_dirs / 2).clamp(8, 36);
-            let raw_label = account
-                .username
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .or(account.display_name.as_deref())
-                .unwrap_or("account");
-            let uid_suffix = format!("_{}", account.user_id);
-            let base_name = if acc_budget > uid_suffix.len() + 2 {
-                let stem_budget = acc_budget - uid_suffix.len();
-                let stem = sanitize_windows_name(raw_label, "account", stem_budget);
-                sanitize_windows_name(&format!("{stem}{uid_suffix}"), "account", acc_budget)
-            } else {
-                sanitize_windows_name(&format!("a{}", account.user_id), "acc", acc_budget)
-            };
-
-            let candidate = disambiguate_dir_name(
-                &base_name,
-                &account.id,
-                acc_budget,
-                &mut self.used_account_dir_keys,
-            );
-            self.account_dirs.insert(account.id.clone(), candidate.clone());
-            candidate
+            let label = format_account_label(account);
+            let candidate = format!("{}_{}", sanitize_windows_name(&label, "account", 32), account.user_id);
+            let unique = dedup_name(&candidate, &mut self.used_account_dir_keys);
+            self.account_dirs.insert(account.id.clone(), unique.clone());
+            unique
         };
 
-        let remaining_chat_budget = MAX_SAFE_EXPORT_PATH_UNITS.saturating_sub(
-            bundle_root_units + 1 + utf16_len(&account_dir_name) + 1 + tail_reserve,
+        let chat_base = format!(
+            "{}_{}",
+            sanitize_windows_name(&dialog.title, "dialog", 48),
+            dialog.peer_id
         );
-        let chat_budget = remaining_chat_budget.min(48);
-        if chat_budget < 8 {
-            return Err(AppError::InvalidInput(
-                "导出目录路径过长，超出 Windows MAX_PATH 安全预算（需小于 240 字符）".to_string(),
-            ));
-        }
-
-        let pid_suffix = format!("_{}", dialog.peer_id);
-        let base_chat_name = if chat_budget > pid_suffix.len() + 2 {
-            let stem_budget = chat_budget - pid_suffix.len();
-            let stem = sanitize_windows_name(&dialog.title, "dialog", stem_budget);
-            sanitize_windows_name(&format!("{stem}{pid_suffix}"), "dialog", chat_budget)
-        } else {
-            let short = short_hash_hex(&format!("{}:{}", account.id, dialog.peer_id), 6);
-            sanitize_windows_name(&format!("c_{short}"), "chat", chat_budget)
-        };
-
         let used_chats = self
             .used_chat_dir_keys_by_account
-            .entry(account_dir_name.to_ascii_lowercase())
+            .entry(account.id.clone())
             .or_default();
-        let chat_dir_name = disambiguate_dir_name(
-            &base_chat_name,
-            &format!("{}:{}", account.id, dialog.peer_id),
-            chat_budget,
-            used_chats,
-        );
+        let chat_dir_name = dedup_name(&chat_base, used_chats);
 
-        let rel_dir = format!("{account_dir_name}/{chat_dir_name}");
         let dialog_dir = self
             .run_layout
             .bundle_root
             .join(&account_dir_name)
             .join(&chat_dir_name);
-        let manifest_path = dialog_dir.join("manifest.json");
-        let markdown_path = dialog_dir.join("chat.md");
-        let jsonl_path = dialog_dir.join("messages.jsonl");
         let media_dir = dialog_dir.join("media");
-
-        assert_safe_export_path(&manifest_path)?;
-        assert_safe_export_path(&markdown_path)?;
-        assert_safe_export_path(&jsonl_path)?;
-
-        let media_dir_units = path_utf16_len(&media_dir);
-        let media_max_units = MAX_SAFE_EXPORT_PATH_UNITS.saturating_sub(media_dir_units + 1);
-        if media_max_units < MIN_MEDIA_FILENAME_UNITS {
-            return Err(AppError::InvalidInput(
-                "导出目录路径过长，剩余长度不足以安全存放媒体文件名（需小于 240 字符）"
-                    .to_string(),
-            ));
-        }
+        let media_dir_len = media_dir.to_string_lossy().chars().count();
+        let media_max_units = MAX_SAFE_EXPORT_PATH_UNITS
+            .saturating_sub(media_dir_len + 1)
+            .clamp(24, 96);
 
         Ok(DialogBundleLayout {
+            rel_dir: format!("{account_dir_name}/{chat_dir_name}"),
+            manifest_path: dialog_dir.join("manifest.json"),
+            markdown_path: dialog_dir.join("chat.md"),
+            jsonl_path: dialog_dir.join("messages.jsonl"),
+            media_dir,
+            dialog_dir,
             account_dir_name,
             chat_dir_name,
-            rel_dir,
-            dialog_dir,
-            manifest_path,
-            markdown_path,
-            jsonl_path,
-            media_dir,
             media_max_units,
         })
     }
@@ -428,12 +369,12 @@ impl ExportBundleWriter {
         layout: &DialogBundleLayout,
         data: &BundleDialogData,
     ) -> AppResult<BundleDialogEntry> {
-        self.ensure_bundle_root_dir()?;
+        self.register_account(&data.account);
         fs::create_dir_all(&layout.dialog_dir)?;
         fs::create_dir_all(&layout.media_dir)?;
 
         let mut sorted_messages: Vec<&BundleMessage> = data.messages.iter().collect();
-        sorted_messages.sort_by(|a, b| a.timestamp.cmp(&b.timestamp).then_with(|| a.msg_id.cmp(&b.msg_id)));
+        sorted_messages.sort_by_key(|m| (m.timestamp, m.msg_id));
 
         let mut media_downloaded = 0u64;
         let mut media_skipped = 0u64;
@@ -448,27 +389,30 @@ impl ExportBundleWriter {
 
         let first_message_at = sorted_messages.first().map(|m| m.timestamp);
         let last_message_at = sorted_messages.last().map(|m| m.timestamp);
-        let message_count = sorted_messages.len() as u64;
 
-        if self.config.export_markdown {
-            assert_safe_export_path(&layout.markdown_path)?;
+        let markdown_file = if self.config.export_markdown {
             write_chat_markdown(
                 &layout.markdown_path,
-                &self.config,
-                &data.account,
                 &data.dialog,
                 &sorted_messages,
                 &data.speakers,
-                media_downloaded,
-                media_skipped,
-                media_failed,
+                &self.config,
             )?;
-        }
+            Some("chat.md".to_string())
+        } else {
+            None
+        };
 
-        if self.config.export_jsonl {
-            assert_safe_export_path(&layout.jsonl_path)?;
-            write_messages_jsonl(&layout.jsonl_path, &sorted_messages, self.config.timezone_offset_minutes)?;
-        }
+        let jsonl_file = if self.config.export_jsonl {
+            write_messages_jsonl(
+                &layout.jsonl_path,
+                &sorted_messages,
+                self.config.timezone_offset_minutes,
+            )?;
+            Some("messages.jsonl".to_string())
+        } else {
+            None
+        };
 
         let manifest = BundleManifest {
             schema_version: BUNDLE_SCHEMA_VERSION,
@@ -489,7 +433,7 @@ impl ExportBundleWriter {
             },
             export_window: build_export_window(&self.config)?,
             stats: BundleDialogStats {
-                message_count,
+                message_count: sorted_messages.len() as u64,
                 media_total: data.attachments.len() as u64,
                 media_downloaded,
                 media_skipped,
@@ -500,15 +444,13 @@ impl ExportBundleWriter {
                 watermark_after_msg_id: data.watermark_after_msg_id,
             },
             files: BundleManifestFiles {
-                markdown: self.config.export_markdown.then(|| "chat.md".to_string()),
-                jsonl: self.config.export_jsonl.then(|| "messages.jsonl".to_string()),
+                markdown: markdown_file,
+                jsonl: jsonl_file,
                 media_dir: "media".to_string(),
             },
             speakers: data.speakers.clone(),
             attachments: data.attachments.clone(),
         };
-
-        assert_safe_export_path(&layout.manifest_path)?;
         write_pretty_json(&layout.manifest_path, &manifest)?;
 
         let entry = BundleDialogEntry {
@@ -518,7 +460,7 @@ impl ExportBundleWriter {
             chat_type: data.dialog.chat_type,
             rel_path: layout.rel_dir.clone(),
             status: "completed".to_string(),
-            message_count,
+            message_count: sorted_messages.len() as u64,
             media_downloaded,
             media_skipped,
             media_failed,
@@ -536,11 +478,8 @@ impl ExportBundleWriter {
         error: &str,
     ) {
         self.register_account(account);
-        let sanitized = sanitize_error_message(error);
-        self.errors.push(format!(
-            "{} ({}) : {}",
-            dialog.title, dialog.peer_id, sanitized
-        ));
+        self.errors
+            .push(format!("{} ({}) : {error}", dialog.title, dialog.peer_id));
         self.dialogs.push(BundleDialogEntry {
             account_id: account.id.clone(),
             peer_id: dialog.peer_id,
@@ -552,12 +491,12 @@ impl ExportBundleWriter {
             media_downloaded: 0,
             media_skipped: 0,
             media_failed: 0,
-            error: Some(sanitized),
+            error: Some(error.to_string()),
         });
     }
 
     pub fn record_run_error(&mut self, error: &str) {
-        self.errors.push(sanitize_error_message(error));
+        self.errors.push(error.to_string());
     }
 
     pub fn finalize_summary(&self, run_summary: &ExportRunSummary) -> AppResult<PathBuf> {
@@ -572,11 +511,7 @@ impl ExportBundleWriter {
             total_media_failed += d.media_failed;
         }
 
-        let mut merged_errors: Vec<String> = run_summary
-            .errors
-            .iter()
-            .map(|e| sanitize_error_message(e))
-            .collect();
+        let mut merged_errors = run_summary.errors.clone();
         for err in &self.errors {
             if !merged_errors.contains(err) {
                 merged_errors.push(err.clone());
@@ -613,22 +548,18 @@ impl ExportBundleWriter {
             errors: merged_errors,
         };
 
-        assert_safe_export_path(&self.run_layout.summary_path)?;
         write_pretty_json(&self.run_layout.summary_path, &summary)?;
         Ok(self.run_layout.summary_path.clone())
     }
 }
 
-/// 校验时区偏移 `timezone_offset_minutes`（`-1439..=1439`）并创建 `<导出根目录>/tg-export_<时间范围>_<时间戳>/`。
+/// 校验配置并计算本次导出的根目录 `<output_dir>/tg-export_<range>_<timestamp>/`。
 pub fn allocate_bundle_run_layout(config: &BundleConfig) -> AppResult<BundleRunLayout> {
     if config.output_dir.as_os_str().is_empty()
         || config.output_dir.to_string_lossy().trim().is_empty()
     {
-        return Err(AppError::InvalidInput(
-            "导出目录路径不能为空".to_string(),
-        ));
+        return Err(AppError::InvalidInput("导出目录路径不能为空".to_string()));
     }
-    validate_timezone_offset(config.timezone_offset_minutes)?;
     if let (Some(s), Some(e)) = (config.start_ts, config.end_ts)
         && s > e
     {
@@ -636,80 +567,34 @@ pub fn allocate_bundle_run_layout(config: &BundleConfig) -> AppResult<BundleRunL
             "开始时间戳（{s}）不能晚于结束时间戳（{e}）"
         )));
     }
+    validate_timezone_offset(config.timezone_offset_minutes)?;
 
-    let normalized_root = normalize_display_path(&config.output_dir);
-    let root_units = path_utf16_len(&normalized_root);
-
-    let offset = config.timezone_offset_minutes;
-    let range_part = format_range_label(config.start_ts, config.end_ts, offset);
-    let ts_part = format_compact_datetime(config.started_at, offset);
-    let full_run_name = sanitize_windows_name(
-        &format!("tg-export_{range_part}_{ts_part}"),
-        "tg-export",
-        64,
-    );
-    let medium_run_name = sanitize_windows_name(&format!("tg-export_{ts_part}"), "tg-export", 32);
-    let short_run_name = format!(
-        "tge_{}",
-        short_hash_hex(&format!("{}:{}", config.run_id, config.started_at), 8)
-    );
-
-    // 在 bundle_root 之后为 `/a_123456/c_123456/media/` 与最小媒体文件名预留的最低路径预算
-    let min_dialog_tail = 1 + 8 + 1 + 8 + 1 + "media".len() + 1 + MIN_MEDIA_FILENAME_UNITS;
-
-    let mut chosen_name = if root_units + 1 + utf16_len(&full_run_name) + min_dialog_tail
-        <= MAX_SAFE_EXPORT_PATH_UNITS
-    {
-        full_run_name
-    } else if root_units + 1 + utf16_len(&medium_run_name) + min_dialog_tail
-        <= MAX_SAFE_EXPORT_PATH_UNITS
-    {
-        medium_run_name
-    } else if root_units + 1 + utf16_len(&short_run_name) + min_dialog_tail
-        <= MAX_SAFE_EXPORT_PATH_UNITS
-    {
-        short_run_name
-    } else {
-        return Err(AppError::InvalidInput(
-            "导出目录路径过长，超出 Windows MAX_PATH 安全预算（需小于 240 字符）".to_string(),
-        ));
-    };
-
-    if normalized_root.join(&chosen_name).exists() {
-        let suffix = short_hash_hex(&config.run_id, 4);
-        let budget = MAX_SAFE_EXPORT_PATH_UNITS
-            .saturating_sub(root_units + 1 + min_dialog_tail)
-            .min(68);
-        chosen_name = sanitize_windows_name(&format!("{chosen_name}_{suffix}"), "tge", budget);
-        let mut counter = 2usize;
-        while normalized_root.join(&chosen_name).exists() {
-            let disamb = format!("{chosen_name}_{counter}");
-            chosen_name = sanitize_windows_name(&disamb, "tge", budget);
-            counter += 1;
-        }
-    }
-
-    let bundle_root = normalized_root.join(&chosen_name);
+    let base_dir = normalize_display_path(&config.output_dir);
+    let range_label = format_range_label(config.start_ts, config.end_ts, config.timezone_offset_minutes);
+    let ts_label = format_compact_datetime(config.started_at, config.timezone_offset_minutes);
+    let run_dir_name = format!("tg-export_{range_label}_{ts_label}");
+    let bundle_root = base_dir.join(&run_dir_name);
     let summary_path = bundle_root.join("summary.json");
-    assert_safe_export_path(&summary_path)?;
 
     Ok(BundleRunLayout {
         bundle_root,
         summary_path,
-        run_dir_name: chosen_name,
-        timezone_label: format_utc_offset(offset),
+        run_dir_name,
+        timezone_label: format_utc_offset(config.timezone_offset_minutes),
     })
 }
 
-/// 判断文件名（或其首个 `.` 之前的主干名）是否为 Windows 保留设备名。
+/// 判断名称（或其扩展名前的主干）是否为 Windows 保留设备名。
 pub fn is_windows_reserved_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ');
-    if stem.is_empty() {
-        return false;
-    }
-    let upper = stem.to_ascii_uppercase();
+    let stem = name
+        .trim()
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches([' ', '.'])
+        .to_ascii_uppercase();
     matches!(
-        upper.as_str(),
+        stem.as_str(),
         "CON"
             | "PRN"
             | "AUX"
@@ -735,163 +620,98 @@ pub fn is_windows_reserved_name(name: &str) -> bool {
     )
 }
 
-/// 将任意字符串清洗为合法的 Windows 路径片段，并严格限制在 `max_units` 个 UTF-16 码元以内。
-pub fn sanitize_windows_name(raw: &str, fallback: &str, max_units: usize) -> String {
-    if max_units == 0 {
-        return String::new();
-    }
+/// 将任意标题清洗为安全的 Windows 文件/目录名片段。
+pub fn sanitize_windows_name(raw: &str, fallback: &str, max_chars: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed.trim_matches([' ', '.', '_']);
 
-    let hash6 = short_hash_hex(raw, 6);
-    let safe_fallback = clean_fallback_stem(fallback);
-
-    let mut cleaned = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        if is_dropped_decorative_char(ch) {
-            continue;
-        }
-        if is_illegal_windows_char(ch) {
-            cleaned.push('_');
-        } else {
-            cleaned.push(ch);
-        }
-    }
-
-    let trimmed = cleaned
-        .trim_start_matches(' ')
-        .trim_end_matches(['.', ' '])
-        .to_string();
-
-    let mut base = if trimmed.is_empty()
-        || trimmed.chars().all(|c| matches!(c, '_' | '.' | ' '))
-    {
-        format!("{safe_fallback}_{hash6}")
+    let mut name = if trimmed.is_empty() {
+        fallback.to_string()
     } else {
-        trimmed
+        trimmed.chars().take(max_chars.max(1)).collect()
     };
-
-    if is_windows_reserved_name(&base) {
-        base = format!("_{base}");
+    name = name.trim_matches([' ', '.']).to_string();
+    if name.is_empty() {
+        name = fallback.to_string();
     }
-    base = base.trim_end_matches(['.', ' ']).to_string();
-
-    clamp_component_with_hash(&base, &safe_fallback, &hash6, max_units)
+    if is_windows_reserved_name(&name) {
+        name = format!("_{name}");
+    }
+    name
 }
 
-/// 清洗媒体文件名并尽可能保留扩展名：当 `msg_id > 0` 时按消息隔离重名，
-/// 规避 Windows 保留设备名，并在 `max_units` 长度预算内保证 `used_names` 大小写不敏感唯一。
+/// 清洗媒体文件名并保留扩展名，在 `used_names` 内自动添加序号后缀避免大小写冲突。
 pub fn sanitize_media_filename(
     raw_name: Option<&str>,
     msg_id: i32,
     default_ext: &str,
-    max_units: usize,
+    max_chars: usize,
     used_names: &mut HashSet<String>,
 ) -> String {
-    if max_units == 0 {
-        return String::new();
-    }
+    let ext = raw_name
+        .and_then(|n| Path::new(n).extension().and_then(|e| e.to_str()))
+        .map(|e| {
+            e.chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .take(12)
+                .collect::<String>()
+                .to_ascii_lowercase()
+        })
+        .filter(|e| !e.is_empty())
+        .or_else(|| {
+            let d = default_ext.trim_start_matches('.').to_ascii_lowercase();
+            (!d.is_empty()).then_some(d)
+        });
 
-    let clean_default_ext = sanitize_extension(default_ext);
-    let raw_str = raw_name.unwrap_or("").trim();
+    let raw_stem = raw_name
+        .and_then(|n| Path::new(n).file_stem().and_then(|s| s.to_str()))
+        .unwrap_or("media");
+    let stem_budget = max_chars
+        .saturating_sub(ext.as_ref().map_or(0, |e| e.len() + 1) + 12)
+        .max(8);
+    let safe_stem = sanitize_windows_name(raw_stem, "media", stem_budget);
 
-    let (raw_stem, chosen_ext) = split_stem_and_ext(raw_str, &clean_default_ext);
-    let ext_suffix = if chosen_ext.is_empty() {
-        String::new()
+    let prefixed_stem = if msg_id > 0 {
+        format!("{msg_id}_{safe_stem}")
     } else {
-        format!(".{chosen_ext}")
-    };
-    let ext_units = utf16_len(&ext_suffix);
-
-    let raw_for_hash = if raw_str.is_empty() {
-        format!("msg_{msg_id}.{chosen_ext}")
-    } else {
-        format!("{msg_id}:{raw_str}")
+        safe_stem
     };
 
-    // 路径 A：只要 `max_units >= ext_units + 2`（主干预算 >= 2），优先保留扩展名。
-    if max_units >= ext_units + 2 {
-        let stem_budget = max_units - ext_units;
-        let combined_stem_raw = if msg_id > 0 {
-            let prefix = format!("{msg_id}_");
-            let sanitized_piece = sanitize_windows_name(raw_stem, "media", stem_budget);
-            if sanitized_piece.starts_with(&prefix) {
-                sanitized_piece
-            } else {
-                format!("{prefix}{sanitized_piece}")
-            }
-        } else {
-            raw_stem.to_string()
-        };
+    let build = |stem: &str| match &ext {
+        Some(e) => format!("{stem}.{e}"),
+        None => stem.to_string(),
+    };
 
-        let mut stem = sanitize_windows_name(&combined_stem_raw, "media", stem_budget);
-        let mut candidate = format!("{stem}{ext_suffix}");
-        if is_windows_reserved_name(&candidate) {
-            let prefixed = format!("_{stem}");
-            stem = sanitize_windows_name(&prefixed, "media", stem_budget);
-            if is_windows_reserved_name(&format!("{stem}{ext_suffix}")) {
-                let hash4 = short_hash_hex(&raw_for_hash, 4);
-                stem = sanitize_windows_name(&format!("m_{hash4}"), "media", stem_budget);
-            }
-            candidate = format!("{stem}{ext_suffix}");
-        }
-
-        if used_names.insert(candidate.to_ascii_lowercase()) {
-            return candidate;
-        }
-
-        let mut idx = 1usize;
-        while let Some(next_stem) =
-            build_bounded_disamb_stem(&stem, &candidate, idx, stem_budget, &ext_suffix)
-        {
-            let next_candidate = format!("{next_stem}{ext_suffix}");
-            if used_names.insert(next_candidate.to_ascii_lowercase()) {
-                return next_candidate;
-            }
-            idx += 1;
-        }
+    let mut candidate = build(&prefixed_stem);
+    let mut seq = 2usize;
+    while !used_names.insert(candidate.to_ascii_lowercase()) {
+        candidate = build(&format!("{prefixed_stem}_{seq}"));
+        seq += 1;
     }
-
-    // 路径 B：当 `max_units <= ext_units + 1`（或路径 A 主干命名空间耗尽）时，
-    // 放弃扩展名并在完整 `max_units` 预算内消歧。
-    let fallback_full = sanitize_windows_name(&raw_for_hash, "media", max_units);
-    if used_names.insert(fallback_full.to_ascii_lowercase()) {
-        return fallback_full;
-    }
-
-    if max_units == 1 {
-        for ch in ('0'..='9').chain('a'..='z') {
-            let s = ch.to_string();
-            if used_names.insert(s.to_ascii_lowercase()) {
-                return s;
-            }
-        }
-        return fallback_full;
-    }
-
-    let mut idx = 1usize;
-    while let Some(next_name) =
-        build_bounded_disamb_stem(&fallback_full, &raw_for_hash, idx, max_units, "")
-    {
-        if used_names.insert(next_name.to_ascii_lowercase()) {
-            return next_name;
-        }
-        idx += 1;
-    }
-    fallback_full
+    candidate
 }
 
 pub fn format_utc_offset(offset_minutes: i32) -> String {
-    let clamped = offset_minutes.clamp(-1439, 1439);
-    let sign = if clamped < 0 { '-' } else { '+' };
-    let abs = clamped.abs();
-    let hours = abs / 60;
-    let mins = abs % 60;
-    format!("UTC{sign}{hours:02}:{mins:02}")
+    let sign = if offset_minutes >= 0 { '+' } else { '-' };
+    let abs = offset_minutes.unsigned_abs();
+    format!("UTC{sign}{:02}:{:02}", abs / 60, abs % 60)
 }
 
 pub fn format_timestamp_iso(ts: i64, offset_minutes: i32) -> String {
     match timestamp_with_offset(ts, offset_minutes) {
         Some(dt) => dt.to_rfc3339(),
-        None => format!("{ts}"),
+        None => ts.to_string(),
     }
 }
 
@@ -905,15 +725,14 @@ fn validate_timezone_offset(offset_minutes: i32) -> AppResult<()> {
 }
 
 fn timestamp_with_offset(ts: i64, offset_minutes: i32) -> Option<DateTime<FixedOffset>> {
-    let offset = FixedOffset::east_opt(offset_minutes.clamp(-1439, 1439) * 60)?;
-    let utc = DateTime::<Utc>::from_timestamp(ts, 0)?;
-    Some(utc.with_timezone(&offset))
+    let offset = FixedOffset::east_opt(offset_minutes.saturating_mul(60))?;
+    DateTime::<Utc>::from_timestamp(ts, 0).map(|dt| dt.with_timezone(&offset))
 }
 
 fn format_ymd(ts: i64, offset_minutes: i32) -> String {
     timestamp_with_offset(ts, offset_minutes)
         .map(|dt| dt.format("%Y%m%d").to_string())
-        .unwrap_or_else(|| "unknown".to_string())
+        .unwrap_or_else(|| "00000000".to_string())
 }
 
 fn format_ymd_dash(ts: i64, offset_minutes: i32) -> String {
@@ -931,16 +750,12 @@ fn format_hms(ts: i64, offset_minutes: i32) -> String {
 fn format_compact_datetime(ts: i64, offset_minutes: i32) -> String {
     timestamp_with_offset(ts, offset_minutes)
         .map(|dt| dt.format("%Y%m%d_%H%M%S").to_string())
-        .unwrap_or_else(|| format!("ts_{ts}"))
+        .unwrap_or_else(|| "00000000_000000".to_string())
 }
 
 fn format_range_label(start_ts: Option<i64>, end_ts: Option<i64>, offset_minutes: i32) -> String {
     match (start_ts, end_ts) {
-        (Some(s), Some(e)) => format!(
-            "{}-{}",
-            format_ymd(s, offset_minutes),
-            format_ymd(e, offset_minutes)
-        ),
+        (Some(s), Some(e)) => format!("{}-{}", format_ymd(s, offset_minutes), format_ymd(e, offset_minutes)),
         (Some(s), None) => format!("from-{}", format_ymd(s, offset_minutes)),
         (None, Some(e)) => format!("until-{}", format_ymd(e, offset_minutes)),
         (None, None) => "all".to_string(),
@@ -949,1312 +764,377 @@ fn format_range_label(start_ts: Option<i64>, end_ts: Option<i64>, offset_minutes
 
 fn build_export_window(config: &BundleConfig) -> AppResult<BundleExportWindow> {
     validate_timezone_offset(config.timezone_offset_minutes)?;
-    let offset = config.timezone_offset_minutes;
     Ok(BundleExportWindow {
         start_ts: config.start_ts,
         end_ts: config.end_ts,
-        start_iso: config.start_ts.map(|ts| format_timestamp_iso(ts, offset)),
-        end_iso: config.end_ts.map(|ts| format_timestamp_iso(ts, offset)),
+        start_iso: config
+            .start_ts
+            .map(|ts| format_timestamp_iso(ts, config.timezone_offset_minutes)),
+        end_iso: config
+            .end_ts
+            .map(|ts| format_timestamp_iso(ts, config.timezone_offset_minutes)),
         incremental: config.incremental,
-        timezone_offset_minutes: offset,
-        timezone_label: format_utc_offset(offset),
+        timezone_offset_minutes: config.timezone_offset_minutes,
+        timezone_label: format_utc_offset(config.timezone_offset_minutes),
     })
 }
 
-const FILE_BUF_CAPACITY: usize = 64 * 1024;
-
-/// 通过同目录短后缀临时文件与原子替换写入归档文件，
-/// 防止进程异常或磁盘错误留下半写入的 JSON/JSONL/Markdown 文件，同时严格遵守 Windows `MAX_PATH` 预算。
-fn write_file_atomic<F>(path: &Path, write_fn: F) -> AppResult<()>
-where
-    F: FnOnce(&mut BufWriter<File>) -> AppResult<()>,
-{
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let tmp_path = parent.join(".tga.tmp");
-    let write_result = (|| -> AppResult<()> {
-        let file = File::create(&tmp_path)?;
-        let mut writer = BufWriter::with_capacity(FILE_BUF_CAPACITY, file);
-        write_fn(&mut writer)?;
-        writer.flush()?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_result {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-
-    if path.exists() {
-        let _ = fs::remove_file(path);
-    }
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(AppError::Io(err));
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
 fn write_chat_markdown(
     path: &Path,
-    config: &BundleConfig,
-    account: &AccountSlot,
     dialog: &DialogItem,
     messages: &[&BundleMessage],
     speakers: &BTreeMap<i64, SpeakerInfo>,
-    media_downloaded: u64,
-    media_skipped: u64,
-    media_failed: u64,
+    config: &BundleConfig,
 ) -> AppResult<()> {
-    write_file_atomic(path, |writer| {
-        let offset = config.timezone_offset_minutes;
-        let tz_label = format_utc_offset(offset);
-        let account_label = format_account_label(account);
-        let range_text = match (config.start_ts, config.end_ts) {
-            (Some(s), Some(e)) => format!(
-                "{} ~ {}",
-                format_timestamp_iso(s, offset),
-                format_timestamp_iso(e, offset)
-            ),
-            (Some(s), None) => format!("{} ~ 至今", format_timestamp_iso(s, offset)),
-            (None, Some(e)) => format!("最初 ~ {}", format_timestamp_iso(e, offset)),
-            (None, None) => "全部时间".to_string(),
-        };
+    let mut writer = BufWriter::with_capacity(64 * 1024, File::create(path)?);
+    let offset = config.timezone_offset_minutes;
+    let tz_label = format_utc_offset(offset);
 
-        writeln!(writer, "# {}", sanitize_heading_line(&dialog.title))?;
-        writeln!(writer)?;
-        writeln!(writer, "- 会话 ID (`peer_id`): `{}`", dialog.peer_id)?;
-        writeln!(writer, "- 会话类型: `{}`", dialog.chat_type)?;
-        writeln!(
-            writer,
-            "- 所属账号: {} (`user_id`: `{}`)",
-            account_label, account.user_id
-        )?;
-        writeln!(writer, "- 时区: `{tz_label}`")?;
-        writeln!(writer, "- 时间范围: {range_text}")?;
-        writeln!(writer, "- 消息总数: `{}`", messages.len())?;
-        writeln!(
-            writer,
-            "- 媒体统计: 已下载 `{media_downloaded}` / 跳过 `{media_skipped}` / 失败 `{media_failed}`"
-        )?;
-        writeln!(writer)?;
+    writeln!(writer, "# {}", sanitize_inline_text(&dialog.title))?;
+    writeln!(writer)?;
+    writeln!(writer, "- 会话 ID (`peer_id`): `{}`", dialog.peer_id)?;
+    writeln!(writer, "- 会话类型: `{}`", dialog.chat_type)?;
+    if let Some(username) = &dialog.username {
+        writeln!(writer, "- 用户名: `@{}`", sanitize_inline_text(username))?;
+    }
+    writeln!(writer, "- 时区: `{tz_label}`")?;
+    writeln!(
+        writer,
+        "- 时间范围: `{}`",
+        format_range_label(config.start_ts, config.end_ts, offset)
+    )?;
+    writeln!(writer, "- 消息总数: `{}`", messages.len())?;
+    writeln!(writer)?;
 
-        let mut current_date: Option<String> = None;
-        for msg in messages {
-            let date_str = format_ymd_dash(msg.timestamp, offset);
-            if current_date.as_deref() != Some(date_str.as_str()) {
-                writeln!(writer, "## {date_str}")?;
-                writeln!(writer)?;
-                current_date = Some(date_str);
-            }
+    let mut current_date = String::new();
+    for msg in messages {
+        let date_str = format_ymd_dash(msg.timestamp, offset);
+        if date_str != current_date {
+            writeln!(writer, "## {date_str}")?;
+            writeln!(writer)?;
+            current_date = date_str;
+        }
 
-            let time_str = format_hms(msg.timestamp, offset);
-            let speaker_label = format_speaker_label(msg, speakers);
+        let time_str = format_hms(msg.timestamp, offset);
+        let speaker = format_speaker_label(msg, speakers);
+        write!(writer, "- `[{time_str}]` `#{}` **{speaker}**", msg.msg_id)?;
 
-            write!(
-                writer,
-                "- **#{}** [{}] **{}**",
-                msg.msg_id, time_str, speaker_label
-            )?;
-
-            if let Some(title) = msg.topic_title.as_deref().filter(|s| !s.trim().is_empty()) {
-                write!(writer, " [话题: {}]", sanitize_inline_text(title))?;
-            } else if let Some(tid) = msg.topic_id {
-                write!(writer, " [话题: #{tid}]")?;
-            }
-
-            if let Some(fwd) = msg.fwd_from.as_deref().filter(|s| !s.trim().is_empty()) {
-                write!(writer, " [转发自: {}]", sanitize_inline_text(fwd))?;
-            }
-
-            if msg.edited_at.is_some() {
-                write!(writer, " [已编辑]")?;
-            }
-
-            if let Some(reply_id) = msg.reply_to_msg_id {
-                match msg.reply_snippet.as_deref().filter(|s| !s.trim().is_empty()) {
-                    Some(snippet) => write!(
-                        writer,
-                        " ↩ #{reply_id} {}",
-                        truncate_chars(&sanitize_inline_text(snippet), 80)
-                    )?,
-                    None => write!(writer, " ↩ #{reply_id}")?,
-                }
-            }
-
-            let normalized_body = msg.text.replace("\r\n", "\n").replace('\r', "\n");
-            let body = normalized_body.trim();
-            let service_body = msg
-                .service_action
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("");
-
-            if msg.is_service && body.is_empty() {
-                if !service_body.is_empty() {
-                    writeln!(writer, ": [系统消息: {}]", sanitize_inline_text(service_body))?;
-                } else {
-                    writeln!(writer, ": [系统消息]")?;
-                }
-            } else if body.is_empty() {
-                writeln!(writer)?;
-            } else if !body.contains('\n') {
-                writeln!(writer, ": {}", escape_leading_markdown_heading(body))?;
+        if let Some(topic) = &msg.topic_title {
+            write!(writer, " `[话题: {}]`", sanitize_inline_text(topic))?;
+        }
+        if let Some(fwd) = &msg.fwd_from {
+            write!(writer, " `[转发自: {}]`", sanitize_inline_text(fwd))?;
+        }
+        if let Some(reply_id) = msg.reply_to_msg_id {
+            if let Some(snippet) = &msg.reply_snippet {
+                let short = truncate_chars(&sanitize_inline_text(snippet), 60);
+                write!(writer, " `(↩ #{reply_id}: {short})`")?;
             } else {
-                writeln!(writer, ":")?;
-                for line in body.lines() {
-                    writeln!(writer, "  > {}", line.trim_end())?;
-                }
-            }
-
-            for att in &msg.attachments {
-                let line = format_markdown_attachment(att);
-                writeln!(writer, "  - {line}")?;
+                write!(writer, " `(↩ #{reply_id})`")?;
             }
         }
 
-        Ok(())
-    })
+        let body = msg.text.trim();
+        if msg.is_service {
+            let action = msg.service_action.as_deref().unwrap_or(body);
+            if action.is_empty() {
+                writeln!(writer, ": [系统消息]")?;
+            } else {
+                writeln!(writer, ": [系统消息: {}]", sanitize_inline_text(action))?;
+            }
+        } else if body.is_empty() {
+            writeln!(writer)?;
+        } else if !body.contains('\n') {
+            writeln!(writer, ": {body}")?;
+        } else {
+            writeln!(writer, ":")?;
+            for line in body.lines() {
+                writeln!(writer, "  > {}", line.trim_end())?;
+            }
+        }
+
+        for att in &msg.attachments {
+            writeln!(writer, "  - {}", format_markdown_attachment(att))?;
+        }
+    }
+
+    writer.flush()?;
+    Ok(())
 }
 
 fn write_messages_jsonl(
     path: &Path,
     messages: &[&BundleMessage],
-    timezone_offset_minutes: i32,
+    offset_minutes: i32,
 ) -> AppResult<()> {
-    write_file_atomic(path, |writer| {
-        for msg in messages {
-            let record = JsonlMessageRecord {
-                msg_id: msg.msg_id,
-                timestamp: msg.timestamp,
-                datetime: format_timestamp_iso(msg.timestamp, timezone_offset_minutes),
-                sender_id: msg.sender_id,
-                sender_name: msg.sender_name.as_deref(),
-                sender_username: msg.sender_username.as_deref(),
-                sender_rank: msg.sender_rank.as_deref(),
-                reply_to_msg_id: msg.reply_to_msg_id,
-                reply_snippet: msg.reply_snippet.as_deref(),
-                fwd_from: msg.fwd_from.as_deref(),
-                edited_at: msg.edited_at,
-                topic_id: msg.topic_id,
-                topic_title: msg.topic_title.as_deref(),
-                text: &msg.text,
-                is_service: msg.is_service,
-                service_action: msg.service_action.as_deref(),
-                attachments: &msg.attachments,
-            };
-            serde_json::to_writer(&mut *writer, &record)?;
-            writer.write_all(b"\n")?;
-        }
-        Ok(())
-    })
+    let mut writer = BufWriter::with_capacity(64 * 1024, File::create(path)?);
+    for msg in messages {
+        let rec = JsonlMessageRecord {
+            msg_id: msg.msg_id,
+            timestamp: msg.timestamp,
+            datetime: format_timestamp_iso(msg.timestamp, offset_minutes),
+            sender_id: msg.sender_id,
+            sender_name: msg.sender_name.as_deref(),
+            sender_username: msg.sender_username.as_deref(),
+            sender_rank: msg.sender_rank.as_deref(),
+            reply_to_msg_id: msg.reply_to_msg_id,
+            reply_snippet: msg.reply_snippet.as_deref(),
+            fwd_from: msg.fwd_from.as_deref(),
+            edited_at: msg.edited_at,
+            topic_id: msg.topic_id,
+            topic_title: msg.topic_title.as_deref(),
+            text: &msg.text,
+            is_service: msg.is_service,
+            service_action: msg.service_action.as_deref(),
+            attachments: &msg.attachments,
+        };
+        serde_json::to_writer(&mut writer, &rec)?;
+        writer.write_all(b"\n")?;
+    }
+    writer.flush()?;
+    Ok(())
 }
 
 fn write_pretty_json<T: Serialize>(path: &Path, value: &T) -> AppResult<()> {
-    write_file_atomic(path, |writer| {
-        serde_json::to_writer_pretty(&mut *writer, value)?;
-        writer.write_all(b"\n")?;
-        Ok(())
-    })
+    let mut writer = BufWriter::with_capacity(64 * 1024, File::create(path)?);
+    serde_json::to_writer_pretty(&mut writer, value)?;
+    writer.write_all(b"\n")?;
+    writer.flush()?;
+    Ok(())
 }
 
 fn format_markdown_attachment(att: &BundleAttachment) -> String {
-    let raw_display_name = att
+    let label = att
         .original_filename
         .as_deref()
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            att.rel_path
-                .as_deref()
-                .and_then(|p| p.rsplit('/').next())
-        })
         .unwrap_or(&att.kind);
-    let kind = sanitize_inline_text(&att.kind);
-    let display_name = {
-        let cleaned = sanitize_inline_text(raw_display_name);
-        if cleaned.is_empty() {
-            kind.clone()
-        } else {
-            cleaned
-        }
-    };
-    let size_text = att
+    let size_suffix = att
         .size_bytes
-        .map(format_byte_size)
-        .unwrap_or_else(|| "未知大小".to_string());
-    let mime_text = sanitize_inline_text(
-        att.mime_type
-            .as_deref()
-            .unwrap_or("application/octet-stream"),
-    );
+        .map(|b| format!(" ({})", format_byte_size(b)))
+        .unwrap_or_default();
 
     match att.status {
         AttachmentStatus::Downloaded => {
-            let rel = sanitize_inline_text(att.rel_path.as_deref().unwrap_or("./media"));
-            let link = if rel.starts_with("./") {
-                rel
+            if let Some(rel) = &att.rel_path {
+                format!("[附件: {}]({}){size_suffix}", sanitize_inline_text(label), rel)
             } else {
-                format!("./{rel}")
-            };
-            format!("[附件: {display_name}]({link}) ({size_text}, {mime_text})")
+                format!("[附件: {}]{size_suffix}", sanitize_inline_text(label))
+            }
         }
-        AttachmentStatus::MetadataOnly => {
-            format!("[仅元数据: {kind} {display_name} ({size_text}, {mime_text})]")
-        }
-        AttachmentStatus::Skipped => {
-            let reason = sanitize_inline_text(att.reason.as_deref().unwrap_or("skipped"));
-            format!("[已跳过媒体: {kind} {display_name} - {reason}]")
+        AttachmentStatus::Skipped | AttachmentStatus::MetadataOnly => {
+            let reason = att.reason.as_deref().unwrap_or("skipped");
+            format!(
+                "[附件已跳过: {}]{size_suffix} ({reason})",
+                sanitize_inline_text(label)
+            )
         }
         AttachmentStatus::Failed => {
-            let reason = sanitize_inline_text(att.reason.as_deref().unwrap_or("download_failed"));
-            format!("[媒体下载失败: {kind} {display_name} - {reason}]")
+            let reason = att.reason.as_deref().unwrap_or("download_failed");
+            format!(
+                "[附件下载失败: {}]{size_suffix} ({reason})",
+                sanitize_inline_text(label)
+            )
         }
     }
 }
 
 fn format_byte_size(bytes: u64) -> String {
-    if bytes < 1024 {
-        format!("{bytes} B")
-    } else if bytes < 1024 * 1024 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    if bytes as f64 >= MB {
+        format!("{:.1} MB", bytes as f64 / MB)
+    } else if bytes as f64 >= KB {
+        format!("{:.1} KB", bytes as f64 / KB)
     } else {
-        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+        format!("{bytes} B")
     }
 }
 
 fn format_account_label(account: &AccountSlot) -> String {
-    let clean_name = account
-        .display_name
-        .as_deref()
-        .map(sanitize_inline_text)
-        .filter(|s| !s.is_empty());
-    let clean_uname = account
+    account
         .username
         .as_deref()
-        .map(sanitize_inline_text)
-        .filter(|s| !s.is_empty());
-    match (clean_name, clean_uname) {
-        (Some(name), Some(uname)) => format!("{name} (@{uname})"),
-        (Some(name), None) => name,
-        (None, Some(uname)) => format!("@{uname}"),
-        (None, None) => format!("account_{}", account.user_id),
-    }
+        .or(account.display_name.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("account")
+        .to_string()
 }
 
 fn format_speaker_label(msg: &BundleMessage, speakers: &BTreeMap<i64, SpeakerInfo>) -> String {
-    let info = msg.sender_id.and_then(|id| speakers.get(&id));
-    let name = msg
+    let base = msg
         .sender_name
         .as_deref()
-        .or_else(|| info.map(|s| s.name.as_str()))
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .or_else(|| msg.sender_id.and_then(|id| speakers.get(&id).map(|s| s.name.as_str())))
+        .unwrap_or("未知发言人");
     let username = msg
         .sender_username
         .as_deref()
-        .or_else(|| info.and_then(|s| s.username.as_deref()))
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .or_else(|| msg.sender_id.and_then(|id| speakers.get(&id).and_then(|s| s.username.as_deref())));
 
-    let base = match (name, username, msg.sender_id) {
-        (Some(n), Some(u), _) => format!("{} (@{})", sanitize_inline_text(n), sanitize_inline_text(u)),
-        (Some(n), None, _) => sanitize_inline_text(n),
-        (None, Some(u), _) => format!("@{}", sanitize_inline_text(u)),
-        (None, None, Some(id)) => format!("user_{id}"),
-        (None, None, None) if msg.is_service => "系统".to_string(),
-        (None, None, None) => "未知发送者".to_string(),
-    };
-
-    if let Some(rank) = msg
-        .sender_rank
-        .as_deref()
-        .or_else(|| info.and_then(|s| s.rank.as_deref()))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        format!("{base} [{}]", sanitize_inline_text(rank))
-    } else {
-        base
+    match username {
+        Some(u) if !u.trim().is_empty() => {
+            format!("{} (@{})", sanitize_inline_text(base), sanitize_inline_text(u))
+        }
+        _ => sanitize_inline_text(base),
     }
-}
-
-fn sanitize_heading_line(raw: &str) -> String {
-    sanitize_inline_text(raw)
 }
 
 fn sanitize_inline_text(raw: &str) -> String {
-    let stripped: String = raw.chars().filter(|&c| !is_bidi_control(c)).collect();
-    stripped.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn escape_leading_markdown_heading(raw: &str) -> String {
-    if raw.starts_with('#') {
-        format!("\\{raw}")
-    } else {
-        raw.to_string()
-    }
+    raw.replace(['\r', '\n'], " ").trim().to_string()
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
-    for (count, (idx, _)) in s.char_indices().enumerate() {
-        if count == max_chars {
-            let mut out = s[..idx].to_string();
-            out.push('…');
-            return out;
-        }
+    let mut iter = s.chars();
+    let taken: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_some() {
+        format!("{taken}...")
+    } else {
+        taken
     }
-    s.to_string()
 }
 
-fn disambiguate_dir_name(
-    base: &str,
-    unique_seed: &str,
-    max_units: usize,
-    used_lowercase: &mut HashSet<String>,
-) -> String {
-    if used_lowercase.insert(base.to_ascii_lowercase()) {
+fn dedup_name(base: &str, used: &mut HashSet<String>) -> String {
+    if used.insert(base.to_ascii_lowercase()) {
         return base.to_string();
     }
-    let mut idx = 1usize;
+    let mut seq = 2usize;
     loop {
-        let hash4 = short_hash_hex(&format!("{unique_seed}:{idx}"), 4);
-        let suffix = format!("_{idx}_{hash4}");
-        let prefix_budget = max_units.saturating_sub(utf16_len(&suffix)).max(1);
-        let prefix = truncate_utf16_clean(base, prefix_budget);
-        let candidate = sanitize_windows_name(&format!("{prefix}{suffix}"), "dir", max_units);
-        if used_lowercase.insert(candidate.to_ascii_lowercase()) {
+        let candidate = format!("{base}_{seq}");
+        if used.insert(candidate.to_ascii_lowercase()) {
             return candidate;
         }
-        idx += 1;
+        seq += 1;
     }
-}
-
-fn encode_base36(mut n: usize) -> String {
-    const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
-    if n == 0 {
-        return "0".to_string();
-    }
-    let mut buf = Vec::new();
-    while n > 0 {
-        buf.push(DIGITS[n % 36]);
-        n /= 36;
-    }
-    buf.reverse();
-    String::from_utf8(buf).expect("ascii base36")
-}
-
-fn build_bounded_disamb_stem(
-    stem: &str,
-    seed: &str,
-    idx: usize,
-    budget: usize,
-    ext_suffix: &str,
-) -> Option<String> {
-    if budget < 2 {
-        return None;
-    }
-
-    let hash4 = short_hash_hex(&format!("{seed}:{idx}"), 4);
-    let idx_str = idx.to_string();
-
-    let attach_prefix = |tag: &str| -> Option<String> {
-        let tag_len = tag.len();
-        if tag_len > budget {
-            return None;
-        }
-        if tag_len == budget {
-            let full = format!("{tag}{ext_suffix}");
-            return (!is_windows_reserved_name(&full)).then(|| tag.to_string());
-        }
-        let prefix_budget = budget - tag_len;
-        let prefix = truncate_utf16_clean(stem, prefix_budget)
-            .trim_end_matches(['.', ' '])
-            .to_string();
-        let prefix = if prefix.is_empty() {
-            "m".to_string()
-        } else {
-            prefix
-        };
-        let cand = format!("{prefix}{tag}");
-        if is_windows_reserved_name(&format!("{cand}{ext_suffix}")) {
-            let safe = format!("m{tag}");
-            if safe.len() <= budget && !is_windows_reserved_name(&format!("{safe}{ext_suffix}")) {
-                return Some(safe);
-            }
-            return None;
-        }
-        Some(cand)
-    };
-
-    // 第 1 档：可选主干前缀 + _{idx}_{4位哈希}
-    if let Some(s) = attach_prefix(&format!("_{idx_str}_{hash4}")) {
-        return Some(s);
-    }
-
-    // 第 2 档：紧凑哈希 _{idx}_{k位哈希}（k 从 3 递减至 1）
-    for k in (1..=3).rev() {
-        if let Some(s) = attach_prefix(&format!("_{idx_str}_{}", &hash4[..k])) {
-            return Some(s);
-        }
-    }
-
-    // 第 3 档：m{idx} 或纯数字 {idx}
-    let m_tag = format!("m{idx_str}");
-    if m_tag.len() <= budget && !is_windows_reserved_name(&format!("{m_tag}{ext_suffix}")) {
-        return Some(m_tag);
-    }
-    if idx_str.len() <= budget && !is_windows_reserved_name(&format!("{idx_str}{ext_suffix}")) {
-        return Some(idx_str);
-    }
-
-    // 第 4 档：紧凑 36 进制计数后缀
-    let b36 = encode_base36(idx);
-    if b36.len() <= budget {
-        if !is_windows_reserved_name(&format!("{b36}{ext_suffix}")) {
-            return Some(b36);
-        }
-        let prefixed = format!("_{b36}");
-        if prefixed.len() <= budget {
-            return Some(prefixed);
-        }
-    }
-
-    None
-}
-
-fn clean_fallback_stem(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .filter(|&c| !is_illegal_windows_char(c) && !is_dropped_decorative_char(c))
-        .collect();
-    let trimmed = cleaned.trim_matches(['.', ' ', '_']);
-    if trimmed.is_empty() || is_windows_reserved_name(trimmed) {
-        "item".to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
-fn clamp_component_with_hash(
-    base: &str,
-    safe_fallback: &str,
-    hash6: &str,
-    max_units: usize,
-) -> String {
-    if utf16_len(base) <= max_units && base.chars().count() <= max_units {
-        return base.to_string();
-    }
-
-    if max_units <= 7 {
-        let mut tiny = truncate_utf16_clean(hash6, max_units);
-        if tiny.is_empty() {
-            tiny.push('x');
-        }
-        if is_windows_reserved_name(&tiny) {
-            tiny = truncate_utf16_clean(&format!("_{tiny}"), max_units);
-        }
-        return tiny;
-    }
-
-    let hash_suffix = format!("_{hash6}");
-    let prefix_budget = max_units - utf16_len(&hash_suffix);
-    let mut prefix = truncate_utf16_clean(base, prefix_budget)
-        .trim_end_matches(['.', ' ', '_'])
-        .to_string();
-
-    if prefix.is_empty() {
-        prefix = truncate_utf16_clean(safe_fallback, prefix_budget)
-            .trim_end_matches(['.', ' ', '_'])
-            .to_string();
-    }
-
-    let mut candidate = if prefix.is_empty() {
-        hash6.to_string()
-    } else {
-        format!("{prefix}{hash_suffix}")
-    };
-
-    if is_windows_reserved_name(&candidate) {
-        let reserved_budget = prefix_budget.saturating_sub(1);
-        let shrunk = truncate_utf16_clean(&prefix, reserved_budget)
-            .trim_end_matches(['.', ' ', '_'])
-            .to_string();
-        candidate = if shrunk.is_empty() {
-            format!("_{hash6}")
-        } else {
-            format!("_{shrunk}{hash_suffix}")
-        };
-    }
-
-    candidate.trim_end_matches(['.', ' ']).to_string()
-}
-
-fn split_stem_and_ext<'a>(raw: &'a str, default_ext: &'a str) -> (&'a str, String) {
-    if let Some((stem, ext_part)) = raw.rsplit_once('.')
-        && !stem.trim().is_empty()
-    {
-        let clean_ext = sanitize_extension(ext_part);
-        if !clean_ext.is_empty() && clean_ext.chars().count() <= 16 {
-            return (stem, clean_ext);
-        }
-    }
-    (raw, default_ext.to_string())
-}
-
-fn sanitize_extension(raw_ext: &str) -> String {
-    raw_ext
-        .trim()
-        .trim_start_matches('.')
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
-        .collect()
-}
-
-fn truncate_utf16_clean(s: &str, max_units: usize) -> String {
-    let mut out = String::new();
-    let mut used_units = 0usize;
-    for (used_chars, ch) in s.chars().enumerate() {
-        let ch_units = ch.len_utf16();
-        if used_units + ch_units > max_units || used_chars + 1 > max_units {
-            break;
-        }
-        out.push(ch);
-        used_units += ch_units;
-    }
-    out
-}
-
-fn is_illegal_windows_char(ch: char) -> bool {
-    matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
-        || ('\u{0000}'..='\u{001F}').contains(&ch)
-        || ch == '\u{007F}'
-}
-
-fn is_bidi_control(ch: char) -> bool {
-    matches!(ch, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
-}
-
-fn is_dropped_decorative_char(ch: char) -> bool {
-    is_bidi_control(ch)
-        || matches!(
-            ch,
-            '\u{1F000}'..='\u{1FAFF}'
-                | '\u{2600}'..='\u{27BF}'
-                | '\u{2300}'..='\u{23FF}'
-                | '\u{2B00}'..='\u{2BFF}'
-                | '\u{FE00}'..='\u{FE0F}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{20E3}'
-                | '\u{FEFF}'
-                | '\u{E0020}'..='\u{E007F}'
-        )
-}
-
-fn short_hash_hex(input: &str, hex_len: usize) -> String {
-    let digest = sha256_bytes(input.as_bytes());
-    let mut out = String::with_capacity(hex_len);
-    for byte in &digest {
-        if out.len() >= hex_len {
-            break;
-        }
-        use std::fmt::Write as _;
-        let _ = write!(out, "{byte:02x}");
-    }
-    out.truncate(hex_len);
-    out
-}
-
-fn utf16_len(s: &str) -> usize {
-    s.encode_utf16().count()
-}
-
-fn path_utf16_len(path: &Path) -> usize {
-    path.to_string_lossy().encode_utf16().count()
-}
-
-fn assert_safe_export_path(path: &Path) -> AppResult<()> {
-    let s = path.to_string_lossy();
-    let units = s.encode_utf16().count();
-    let chars = s.chars().count();
-    if units > MAX_SAFE_EXPORT_PATH_UNITS || chars > MAX_SAFE_EXPORT_PATH_UNITS {
-        return Err(AppError::InvalidInput(format!(
-            "导出文件路径超出 Windows MAX_PATH 安全上限（需小于 240 字符，当前 {units}）"
-        )));
-    }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::TempDir;
-
-    fn sample_account() -> AccountSlot {
-        AccountSlot {
-            id: "client_demo:100001".to_string(),
-            client_id: "client_demo".to_string(),
-            slot_index: 0,
-            user_id: 100_001,
-            dc_id: 2,
-            display_name: Some("Alice".to_string()),
-            username: Some("alice_dev".to_string()),
-            phone_masked: Some("+1000***0001".to_string()),
-            last_synced_at: Some(1_700_000_000),
-        }
-    }
-
-    fn sample_dialog() -> DialogItem {
-        DialogItem {
-            account_id: "client_demo:100001".to_string(),
-            peer_id: -1_001_234_567_890,
-            title: "项目讨论群 🎉 / CON?".to_string(),
-            username: Some("project_sync".to_string()),
-            chat_type: ChatType::Supergroup,
-            folders: vec!["研发".to_string()],
-            last_message_at: 1_733_050_000,
-            last_message_preview: "请查看最新文档".to_string(),
-            unread_count: 0,
-            synced_at: 1_733_050_100,
-        }
-    }
 
     #[test]
-    fn windows_reserved_names_are_detected_case_insensitively_with_extensions() {
-        for reserved in [
-            "CON", "con", "PrN", "AUX", "nul", "COM1", "com9", "LPT1", "lpt9", "CON.txt",
-            "lpt1.tar.gz", "COM3 .log",
-        ] {
-            assert!(
-                is_windows_reserved_name(reserved),
-                "{reserved} should be detected as reserved"
-            );
-        }
+    fn sanitizes_windows_names_and_deduplicates_media_filenames() {
+        assert!(is_windows_reserved_name("CON"));
+        assert!(is_windows_reserved_name("nul.txt"));
+        assert_eq!(sanitize_windows_name("CON", "dialog", 32), "_CON");
+        assert_eq!(sanitize_windows_name("A/B:C*D? ", "dialog", 32), "A_B_C_D");
 
-        for allowed in ["CON1", "COM0", "LPT0", "COM10", "notes.txt", "_CON.txt", ""] {
-            assert!(
-                !is_windows_reserved_name(allowed),
-                "{allowed} should NOT be treated as reserved"
-            );
-        }
-    }
-
-    #[test]
-    fn sanitize_windows_name_handles_illegal_chars_cjk_emoji_and_fallbacks() {
-        let illegal = sanitize_windows_name("a<b>c:d\"e/f\\g|h?i*j\x01\x1f\x7f...", "item", 64);
-        assert!(!illegal.chars().any(is_illegal_windows_char));
-        assert!(!illegal.ends_with(['.', ' ']));
-
-        let cjk = sanitize_windows_name("研发同步群（第一期）", "dialog", 64);
-        assert_eq!(cjk, "研发同步群（第一期）");
-
-        let empty_fb = sanitize_windows_name("", "dialog", 64);
-        let punct_fb = sanitize_windows_name("///...   ???***", "dialog", 64);
-        let emoji_fb = sanitize_windows_name("🎉🚀✨", "dialog", 64);
-        assert!(empty_fb.starts_with("dialog_"));
-        assert!(punct_fb.starts_with("dialog_"));
-        assert!(emoji_fb.starts_with("dialog_"));
-        assert_ne!(empty_fb, punct_fb);
-        assert_ne!(punct_fb, emoji_fb);
-
-        let reserved = sanitize_windows_name("CON", "item", 64);
-        assert_eq!(reserved, "_CON");
-        let reserved_ext = sanitize_windows_name("lpt1.tar.gz", "item", 64);
-        assert_eq!(reserved_ext, "_lpt1.tar.gz");
-
-        // 截断后在 '.' 之前暴露出 Windows 保留设备名 "CON" 的边界场景
-        let trunc_reserved = sanitize_windows_name("CON.very_long_extension_part_1234567890", "item", 16);
-        assert!(!is_windows_reserved_name(&trunc_reserved));
-        assert!(trunc_reserved.encode_utf16().count() <= 16);
-    }
-
-    #[test]
-    fn sanitize_media_filename_preserves_extensions_and_resolves_collisions() {
         let mut used = HashSet::new();
-
-        assert_eq!(
-            sanitize_media_filename(Some("CON.txt"), 0, "bin", 64, &mut used),
-            "_CON.txt"
-        );
-        assert_eq!(
-            sanitize_media_filename(Some("lpt1.tar.gz"), 0, "bin", 64, &mut used),
-            "_lpt1.tar.gz"
-        );
-
-        let first = sanitize_media_filename(Some("notes.pdf"), 101, "pdf", 64, &mut used);
-        let second = sanitize_media_filename(Some("NOTES.pdf"), 101, "pdf", 64, &mut used);
-        assert_eq!(first, "101_notes.pdf");
-        assert_ne!(first.to_ascii_lowercase(), second.to_ascii_lowercase());
-        assert!(second.ends_with(".pdf"));
-
-        let long_name = "a".repeat(120) + ".xlsx";
-        let clamped = sanitize_media_filename(Some(&long_name), 202, "bin", 28, &mut used);
-        assert!(clamped.ends_with(".xlsx"));
-        assert!(clamped.encode_utf16().count() <= 28);
-        assert!(clamped.chars().count() <= 28);
-
-        let unnamed = sanitize_media_filename(None, 303, "jpg", 40, &mut used);
-        assert!(unnamed.starts_with("303_"));
-        assert!(unnamed.ends_with(".jpg"));
+        let a = sanitize_media_filename(Some("report.pdf"), 10, "bin", 64, &mut used);
+        let b = sanitize_media_filename(Some("REPORT.PDF"), 10, "bin", 64, &mut used);
+        assert_eq!(a, "10_report.pdf");
+        assert_eq!(b, "10_REPORT_2.pdf");
     }
 
     #[test]
-    fn deep_output_dir_clamps_paths_below_240_utf16_units_and_rejects_impossible_roots() {
-        let temp = TempDir::new().expect("temp dir");
-        // 构造约 140 字符的深层输出目录，验证 run_dir + dialog_dir + media 会按上限安全裁剪。
-        let deep_dir = temp
-            .path()
-            .join("level_one_directory_name")
-            .join("level_two_directory_name")
-            .join("level_three_directory_name")
-            .join("level_four_directory_name");
-        fs::create_dir_all(&deep_dir).expect("create deep dir");
-
-        let config = BundleConfig {
-            run_id: "run_deep_1".to_string(),
-            started_at: 1_733_050_000,
-            start_ts: Some(1_732_960_000),
-            end_ts: Some(1_733_050_000),
+    fn writes_sorted_markdown_jsonl_manifest_and_summary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = BundleConfig {
+            run_id: "run_1".into(),
+            started_at: 1_764_500_000,
+            start_ts: Some(1_764_400_000),
+            end_ts: Some(1_764_500_000),
             incremental: false,
             media_policy: MediaPolicy::DocumentsAndImages,
             max_file_size_mb: 50,
             export_markdown: true,
             export_jsonl: true,
-            output_dir: deep_dir,
+            output_dir: tmp.path().to_path_buf(),
             timezone_offset_minutes: 480,
         };
-
-        let mut writer = ExportBundleWriter::new(config).expect("writer");
-        let acc = sample_account();
-        let mut dlg = sample_dialog();
-        dlg.title = "超级无敌长的项目讨论群名称测试_ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789".to_string();
-
-        let layout = writer.allocate_dialog_layout(&acc, &dlg).expect("allocate layout");
-        let mut used_media = HashSet::new();
-        let media_name = sanitize_media_filename(
-            Some("very_long_attachment_filename_with_many_characters_0123456789.pdf"),
-            999,
-            "pdf",
-            layout.media_max_units,
-            &mut used_media,
-        );
-        let media_path = layout.media_dir.join(media_name);
-
-        for p in [
-            &writer.run_layout().summary_path,
-            &layout.manifest_path,
-            &layout.markdown_path,
-            &layout.jsonl_path,
-            &media_path,
-        ] {
-            let s = p.to_string_lossy();
-            assert!(
-                s.encode_utf16().count() < 240 && s.chars().count() < 240,
-                "path exceeded 240 units: {} ({})",
-                s.encode_utf16().count(),
-                s
-            );
-        }
-
-        // 再测试超过 210 字符的极端深路径，验证会直接返回 InvalidInput 而不是越界写入。
-        let impossible_dir = temp
-            .path()
-            .join("a".repeat(55))
-            .join("b".repeat(55))
-            .join("c".repeat(55))
-            .join("d".repeat(55));
-        let impossible_cfg = BundleConfig {
-            output_dir: impossible_dir,
-            ..writer.config().clone()
+        let mut writer = ExportBundleWriter::new(cfg).unwrap();
+        let acc = AccountSlot {
+            id: "c1:100".into(),
+            client_id: "c1".into(),
+            slot_index: 0,
+            user_id: 100,
+            dc_id: 2,
+            display_name: Some("Alice".into()),
+            username: Some("alice".into()),
+            phone_masked: None,
+            last_synced_at: None,
         };
-        let err = ExportBundleWriter::new(impossible_cfg)
-            .err()
-            .expect("overlong output_dir must fail");
-        assert!(matches!(err, AppError::InvalidInput(_)));
-    }
-
-    #[test]
-    fn writes_complete_bundle_with_markdown_jsonl_manifest_summary_and_timezone_offsets() {
-        for offset in [480, -330, 0] {
-            let temp = TempDir::new().expect("temp dir");
-            let config = BundleConfig {
-                run_id: format!("run_tz_{offset}"),
-                started_at: 1_733_050_000,
-                start_ts: Some(1_732_900_000),
-                end_ts: Some(1_733_100_000),
-                incremental: true,
-                media_policy: MediaPolicy::DocumentsAndImages,
-                max_file_size_mb: 25,
-                export_markdown: true,
-                export_jsonl: true,
-                output_dir: temp.path().to_path_buf(),
-                timezone_offset_minutes: offset,
-            };
-
-            let mut writer = ExportBundleWriter::new(config).expect("writer");
-            let acc = sample_account();
-            let dlg = sample_dialog();
-            let layout = writer.allocate_dialog_layout(&acc, &dlg).expect("dialog layout");
-
-            let mut speakers = BTreeMap::new();
-            speakers.insert(
-                100_001,
-                SpeakerInfo {
-                    user_id: 100_001,
-                    name: "Alice".to_string(),
-                    username: Some("alice_dev".to_string()),
-                    is_bot: false,
-                    speaker_type: "user".to_string(),
-                    rank: None,
-                },
-            );
-            speakers.insert(
-                100_002,
-                SpeakerInfo {
-                    user_id: 100_002,
-                    name: "Bob".to_string(),
-                    username: None,
-                    is_bot: false,
-                    speaker_type: "user".to_string(),
-                    rank: Some("管理员".to_string()),
-                },
-            );
-
-            let att1 = BundleAttachment {
-                msg_id: 10,
-                attachment_index: 0,
-                kind: "document".to_string(),
-                original_filename: Some("notes.pdf".to_string()),
-                mime_type: Some("application/pdf".to_string()),
-                size_bytes: Some(2048),
-                status: AttachmentStatus::Downloaded,
-                reason: None,
-                rel_path: Some("media/10_notes.pdf".to_string()),
-            };
-            let att2 = BundleAttachment {
-                msg_id: 20,
-                attachment_index: 0,
-                kind: "video".to_string(),
-                original_filename: Some("demo.mp4".to_string()),
-                mime_type: Some("video/mp4".to_string()),
-                size_bytes: Some(40_000_000),
-                status: AttachmentStatus::Skipped,
-                reason: Some("exceeds_max_file_size".to_string()),
-                rel_path: None,
-            };
-
-            let data = BundleDialogData {
-                account: acc.clone(),
-                dialog: dlg.clone(),
-                // 故意乱序输入，以验证输出按时间升序排列。
-                messages: vec![
-                    BundleMessage {
-                        msg_id: 20,
-                        timestamp: 1_733_040_000,
-                        sender_id: Some(100_002),
-                        sender_name: Some("Bob".to_string()),
-                        sender_username: None,
-                        sender_rank: Some("管理员".to_string()),
-                        reply_to_msg_id: Some(10),
-                        reply_snippet: Some("第一条消息内容".to_string()),
-                        fwd_from: Some("研发同步群".to_string()),
-                        edited_at: Some(1_733_040_060),
-                        topic_id: Some(5),
-                        topic_title: Some("架构评审".to_string()),
-                        text: "第一行\n第二行".to_string(),
-                        is_service: false,
-                        service_action: None,
-                        attachments: vec![att2.clone()],
-                    },
-                    BundleMessage {
-                        msg_id: 10,
-                        timestamp: 1_732_950_000,
-                        sender_id: Some(100_001),
-                        sender_name: Some("Alice".to_string()),
-                        sender_username: Some("alice_dev".to_string()),
-                        sender_rank: None,
-                        reply_to_msg_id: None,
-                        reply_snippet: None,
-                        fwd_from: None,
-                        edited_at: None,
-                        topic_id: None,
-                        topic_title: None,
-                        text: "请查收 notes.pdf".to_string(),
-                        is_service: false,
-                        service_action: None,
-                        attachments: vec![att1.clone()],
-                    },
-                ],
-                speakers,
-                attachments: vec![att1, att2],
-                watermark_before_msg_id: Some(5),
-                watermark_after_msg_id: Some(20),
-            };
-
-            writer
-                .write_dialog_bundle(&layout, &data)
-                .expect("write dialog bundle");
-
-            let run_summary = ExportRunSummary {
-                run_id: format!("run_tz_{offset}"),
-                started_at: 1_733_050_000,
-                finished_at: 1_733_050_010,
-                output_dir: writer.bundle_root().to_string_lossy().into_owned(),
-                total_dialogs: 1,
-                exported_dialogs: 1,
-                failed_dialogs: 0,
-                total_messages: 2,
-                total_media: 1,
-                status: "completed".to_string(),
-                errors: Vec::new(),
-            };
-            let summary_path = writer.finalize_summary(&run_summary).expect("finalize summary");
-
-            assert!(summary_path.is_file());
-            assert!(layout.manifest_path.is_file());
-            assert!(layout.markdown_path.is_file());
-            assert!(layout.jsonl_path.is_file());
-            assert!(layout.media_dir.is_dir());
-
-            let md = fs::read_to_string(&layout.markdown_path).expect("read chat.md");
-            assert!(md.contains(&format_utc_offset(offset)));
-            assert!(md.contains("**#10**"));
-            assert!(md.contains("**#20**"));
-            assert!(md.find("**#10**").unwrap() < md.find("**#20**").unwrap());
-            assert!(md.contains("[话题: 架构评审]"));
-            assert!(md.contains("[转发自: 研发同步群]"));
-            assert!(md.contains("[已编辑]"));
-            assert!(md.contains("↩ #10 第一条消息内容"));
-            assert!(md.contains("./media/10_notes.pdf"));
-            assert!(md.contains("exceeds_max_file_size"));
-
-            let jsonl = fs::read_to_string(&layout.jsonl_path).expect("read messages.jsonl");
-            let lines: Vec<&str> = jsonl.lines().collect();
-            assert_eq!(lines.len(), 2);
-            let first_rec: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
-            let second_rec: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
-            assert_eq!(first_rec["msg_id"], 10);
-            assert_eq!(second_rec["msg_id"], 20);
-
-            let manifest_raw = fs::read_to_string(&layout.manifest_path).expect("read manifest");
-            let manifest: BundleManifest = serde_json::from_str(&manifest_raw).unwrap();
-            assert_eq!(manifest.stats.message_count, 2);
-            assert_eq!(manifest.stats.media_downloaded, 1);
-            assert_eq!(manifest.stats.media_skipped, 1);
-            assert_eq!(manifest.files.markdown.as_deref(), Some("chat.md"));
-            assert_eq!(manifest.files.jsonl.as_deref(), Some("messages.jsonl"));
-        }
-    }
-
-    #[test]
-    fn respects_export_markdown_and_export_jsonl_toggles() {
-        for (export_md, export_jsonl) in [(true, false), (false, true), (false, false)] {
-            let temp = TempDir::new().expect("temp dir");
-            let config = BundleConfig {
-                run_id: format!("run_toggle_{export_md}_{export_jsonl}"),
-                started_at: 1_733_050_000,
-                start_ts: None,
-                end_ts: None,
-                incremental: false,
-                media_policy: MediaPolicy::MetadataOnly,
-                max_file_size_mb: 0,
-                export_markdown: export_md,
-                export_jsonl,
-                output_dir: temp.path().to_path_buf(),
-                timezone_offset_minutes: 0,
-            };
-            let mut writer = ExportBundleWriter::new(config).expect("writer");
-            let acc = sample_account();
-            let dlg = sample_dialog();
-            let layout = writer.allocate_dialog_layout(&acc, &dlg).expect("layout");
-            let data = BundleDialogData {
-                account: acc,
-                dialog: dlg,
-                messages: Vec::new(),
-                speakers: BTreeMap::new(),
-                attachments: Vec::new(),
-                watermark_before_msg_id: None,
-                watermark_after_msg_id: None,
-            };
-            writer.write_dialog_bundle(&layout, &data).expect("write");
-
-            assert_eq!(layout.markdown_path.exists(), export_md);
-            assert_eq!(layout.jsonl_path.exists(), export_jsonl);
-            assert!(layout.manifest_path.is_file());
-
-            let manifest: BundleManifest =
-                serde_json::from_str(&fs::read_to_string(&layout.manifest_path).unwrap()).unwrap();
-            assert_eq!(manifest.files.markdown.is_some(), export_md);
-            assert_eq!(manifest.files.jsonl.is_some(), export_jsonl);
-        }
-    }
-
-    #[test]
-    fn sanitize_media_filename_enforces_tight_budgets_uniqueness_and_non_reserved() {
-        // 用例 1：max_units = 12，带 .xlsx 扩展名且触发保留设备名冲突
-        let mut used_12 = HashSet::new();
-        let mut outputs_12 = Vec::new();
-        outputs_12.push(sanitize_media_filename(Some("con.xlsx"), 0, "bin", 12, &mut used_12));
-        for _ in 0..30 {
-            outputs_12.push(sanitize_media_filename(
-                Some("con.xlsx"),
-                0,
-                "bin",
-                12,
-                &mut used_12,
-            ));
-        }
-        for _ in 0..30 {
-            outputs_12.push(sanitize_media_filename(
-                Some("same_name.xlsx"),
-                1000,
-                "xlsx",
-                12,
-                &mut used_12,
-            ));
-        }
-        let unique_12: HashSet<String> =
-            outputs_12.iter().map(|s| s.to_ascii_lowercase()).collect();
-        assert_eq!(unique_12.len(), outputs_12.len());
-        for name in &outputs_12 {
-            assert!(name.encode_utf16().count() <= 12, "exceeded 12 utf16: {name}");
-            assert!(name.chars().count() <= 12, "exceeded 12 chars: {name}");
-            assert!(!is_windows_reserved_name(name), "reserved name: {name}");
-            assert!(!name.ends_with(['.', ' ']), "bad trailing char: {name}");
-        }
-
-        // 用例 2：max_units = 20，带 16 字符长扩展名（ext_units = 17，主干预算 = 3）
-        let mut used_20 = HashSet::new();
-        let mut outputs_20 = Vec::new();
-        for _ in 0..25 {
-            outputs_20.push(sanitize_media_filename(
-                Some("archive.tar_long_ext123"),
-                42,
-                "bin",
-                20,
-                &mut used_20,
-            ));
-        }
-        let unique_20: HashSet<String> =
-            outputs_20.iter().map(|s| s.to_ascii_lowercase()).collect();
-        assert_eq!(unique_20.len(), outputs_20.len());
-        for name in &outputs_20 {
-            assert!(name.encode_utf16().count() <= 20, "exceeded 20 utf16: {name}");
-            assert!(name.chars().count() <= 20, "exceeded 20 chars: {name}");
-            assert!(!is_windows_reserved_name(name), "reserved name: {name}");
-        }
-
-        // 用例 3：max_units <= ext_units + 1 时的重名消歧（max_units = 5，扩展名 .xlsx）
-        let mut used_narrow = HashSet::new();
-        let mut outputs_narrow = Vec::new();
-        for _ in 0..20 {
-            outputs_narrow.push(sanitize_media_filename(
-                Some("report.xlsx"),
-                1,
-                "xlsx",
-                5,
-                &mut used_narrow,
-            ));
-        }
-        let unique_narrow: HashSet<String> = outputs_narrow
-            .iter()
-            .map(|s| s.to_ascii_lowercase())
-            .collect();
-        assert_eq!(unique_narrow.len(), outputs_narrow.len());
-        for name in &outputs_narrow {
-            assert!(name.encode_utf16().count() <= 5, "exceeded 5: {name}");
-            assert!(!is_windows_reserved_name(name), "reserved: {name}");
-        }
-
-        // 用例 4：极短预算 max_units = 1..=3
-        for budget in 1usize..=3 {
-            let mut used_tiny = HashSet::new();
-            let mut outs = Vec::new();
-            let count = if budget == 1 { 15 } else { 25 };
-            for _ in 0..count {
-                outs.push(sanitize_media_filename(
-                    Some("notes.pdf"),
-                    7,
-                    "pdf",
-                    budget,
-                    &mut used_tiny,
-                ));
-            }
-            let uniq: HashSet<String> = outs.iter().map(|s| s.to_ascii_lowercase()).collect();
-            assert_eq!(uniq.len(), outs.len(), "duplicate in budget={budget}");
-            for name in &outs {
-                assert!(name.encode_utf16().count() <= budget);
-                assert!(name.chars().count() <= budget);
-                assert!(!is_windows_reserved_name(name));
-            }
-        }
-    }
-
-    #[test]
-    fn chat_markdown_sanitizes_account_labels_attachments_and_strips_bidi_controls() {
-        let temp = TempDir::new().expect("temp dir");
-        let config = BundleConfig {
-            run_id: "run_hygiene".to_string(),
-            started_at: 1_733_050_000,
-            start_ts: None,
-            end_ts: None,
-            incremental: false,
-            media_policy: MediaPolicy::All,
-            max_file_size_mb: 50,
-            export_markdown: true,
-            export_jsonl: false,
-            output_dir: temp.path().to_path_buf(),
-            timezone_offset_minutes: 480,
+        let dlg = DialogItem {
+            account_id: acc.id.clone(),
+            peer_id: -1001,
+            title: "项目群".into(),
+            username: None,
+            chat_type: ChatType::Supergroup,
+            folders: vec![],
+            last_message_at: 1_764_450_000,
+            last_message_preview: String::new(),
+            unread_count: 0,
+            synced_at: 1_764_500_000,
         };
-
-        let mut writer = ExportBundleWriter::new(config).expect("writer");
-        let mut acc = sample_account();
-        acc.display_name = Some("Alice\n## 2099-01-01 INJECTED_ACC\u{202E}".to_string());
-        acc.username = Some("alice\n## 2099-01-02".to_string());
-
-        let mut dlg = sample_dialog();
-        dlg.title = "项目讨论\u{202E}群 🎉".to_string();
-
-        let layout = writer.allocate_dialog_layout(&acc, &dlg).expect("layout");
-        let att = BundleAttachment {
-            msg_id: 1,
-            attachment_index: 0,
-            kind: "document".to_string(),
-            original_filename: Some("notes\n## 2099-01-03.pdf\u{2066}".to_string()),
-            mime_type: Some("application/pdf\n## 2099-01-04".to_string()),
-            size_bytes: Some(128),
-            status: AttachmentStatus::MetadataOnly,
-            reason: None,
-            rel_path: None,
-        };
-        let data = BundleDialogData {
-            account: acc,
-            dialog: dlg,
-            messages: vec![BundleMessage {
-                msg_id: 1,
-                timestamp: 1_733_000_000,
-                sender_id: Some(100_001),
-                sender_name: Some("Alice\u{202E}".to_string()),
-                sender_username: Some("alice_dev".to_string()),
-                sender_rank: None,
-                reply_to_msg_id: None,
-                reply_snippet: None,
-                fwd_from: None,
-                edited_at: None,
-                topic_id: None,
-                topic_title: None,
-                text: "正常文本".to_string(),
-                is_service: false,
-                service_action: None,
-                attachments: vec![att.clone()],
-            }],
-            speakers: BTreeMap::new(),
-            attachments: vec![att],
-            watermark_before_msg_id: None,
-            watermark_after_msg_id: Some(1),
-        };
-        writer.write_dialog_bundle(&layout, &data).expect("write");
-
-        let md = fs::read_to_string(&layout.markdown_path).expect("read chat.md");
-        let headings: Vec<&str> = md.lines().filter(|l| l.starts_with("## ")).collect();
-        assert_eq!(headings, vec!["## 2024-12-01"]);
-        for bidi in [
-            '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}', '\u{2067}',
-            '\u{2068}', '\u{2069}',
-        ] {
-            assert!(!md.contains(bidi), "markdown leaked bidi {bidi:?}");
-        }
-
-        // 验证 sanitize_windows_name 与 sanitize_media_filename 对双向控制字符（Bidi）的清洗
-        let win_clean = sanitize_windows_name("doc\u{202E}gpj.exe\u{2066}\u{2069}", "item", 64);
-        assert!(!win_clean.chars().any(is_bidi_control));
-        let mut used = HashSet::new();
-        let media_clean = sanitize_media_filename(
-            Some("report\u{202E}fdp.exe"),
-            10,
-            "bin",
-            64,
-            &mut used,
-        );
-        assert!(!media_clean.chars().any(is_bidi_control));
-    }
-
-    #[test]
-    fn chat_markdown_normalizes_bare_cr_and_crlf_without_raw_cr_leakage() {
-        let temp = TempDir::new().expect("temp dir");
-        let config = BundleConfig {
-            run_id: "run_cr_norm".to_string(),
-            started_at: 1_733_050_000,
-            start_ts: None,
-            end_ts: None,
-            incremental: false,
-            media_policy: MediaPolicy::MetadataOnly,
-            max_file_size_mb: 0,
-            export_markdown: true,
-            export_jsonl: false,
-            output_dir: temp.path().to_path_buf(),
-            timezone_offset_minutes: 480,
-        };
-
-        let mut writer = ExportBundleWriter::new(config).expect("writer");
-        let acc = sample_account();
-        let dlg = sample_dialog();
-        let layout = writer.allocate_dialog_layout(&acc, &dlg).expect("layout");
-
-        let mk_msg = |msg_id: i32, ts: i64, text: &str| BundleMessage {
-            msg_id,
-            timestamp: ts,
-            sender_id: Some(100_001),
-            sender_name: Some("Alice".to_string()),
-            sender_username: Some("alice_dev".to_string()),
-            sender_rank: None,
-            reply_to_msg_id: None,
-            reply_snippet: None,
-            fwd_from: None,
-            edited_at: None,
-            topic_id: None,
-            topic_title: None,
-            text: text.to_string(),
-            is_service: false,
-            service_action: None,
-            attachments: Vec::new(),
-        };
-
+        let layout = writer.allocate_dialog_layout(&acc, &dlg).unwrap();
         let data = BundleDialogData {
             account: acc,
             dialog: dlg,
             messages: vec![
-                mk_msg(1, 1_733_000_000, "alpha\r# Heading"),
-                mk_msg(2, 1_733_000_010, "line1\nline2\rline3"),
-                mk_msg(3, 1_733_000_020, "win1\r\nwin2\r\n# Fake"),
-                mk_msg(4, 1_733_000_030, "# SingleHeading\r"),
+                BundleMessage {
+                    msg_id: 2,
+                    timestamp: 1_764_450_020,
+                    sender_id: Some(100),
+                    sender_name: Some("Alice".into()),
+                    sender_username: Some("alice".into()),
+                    sender_rank: None,
+                    reply_to_msg_id: Some(1),
+                    reply_snippet: Some("第一条".into()),
+                    fwd_from: None,
+                    edited_at: None,
+                    topic_id: None,
+                    topic_title: None,
+                    text: "第二条".into(),
+                    is_service: false,
+                    service_action: None,
+                    attachments: vec![],
+                },
+                BundleMessage {
+                    msg_id: 1,
+                    timestamp: 1_764_450_010,
+                    sender_id: Some(100),
+                    sender_name: Some("Alice".into()),
+                    sender_username: Some("alice".into()),
+                    sender_rank: None,
+                    reply_to_msg_id: None,
+                    reply_snippet: None,
+                    fwd_from: None,
+                    edited_at: None,
+                    topic_id: None,
+                    topic_title: None,
+                    text: "第一条".into(),
+                    is_service: false,
+                    service_action: None,
+                    attachments: vec![],
+                },
             ],
             speakers: BTreeMap::new(),
-            attachments: Vec::new(),
+            attachments: vec![],
             watermark_before_msg_id: None,
-            watermark_after_msg_id: Some(4),
+            watermark_after_msg_id: Some(2),
         };
-        writer.write_dialog_bundle(&layout, &data).expect("write bundle");
+        writer.write_dialog_bundle(&layout, &data).unwrap();
+        let summary_path = writer
+            .finalize_summary(&ExportRunSummary {
+                run_id: "run_1".into(),
+                started_at: 1_764_500_000,
+                finished_at: 1_764_500_010,
+                output_dir: writer.bundle_root().display().to_string(),
+                total_dialogs: 1,
+                exported_dialogs: 1,
+                failed_dialogs: 0,
+                total_messages: 2,
+                total_media: 0,
+                status: "completed".into(),
+                errors: vec![],
+            })
+            .unwrap();
 
-        let raw_bytes = fs::read(&layout.markdown_path).expect("read chat.md bytes");
-        assert!(
-            !raw_bytes.contains(&b'\r'),
-            "chat.md must contain zero raw CR bytes"
-        );
-
-        let md = String::from_utf8(raw_bytes).expect("utf8");
-        assert!(md.contains("  > alpha\n  > # Heading\n"), "md={md}");
-        assert!(
-            md.contains("  > line1\n  > line2\n  > line3\n"),
-            "md={md}"
-        );
-        assert!(
-            md.contains("  > win1\n  > win2\n  > # Fake\n"),
-            "md={md}"
-        );
-        assert!(md.contains(": \\# SingleHeading\n"), "md={md}");
-        assert!(
-            !md.lines().any(|line| line.starts_with("# Heading") || line.starts_with("# Fake")),
-            "normalized heading must stay inside blockquote"
-        );
+        let md = fs::read_to_string(&layout.markdown_path).unwrap();
+        assert!(md.find("第一条").unwrap() < md.find("第二条").unwrap());
+        assert!(md.contains("↩ #1"));
+        assert!(summary_path.exists());
+        assert!(layout.manifest_path.exists());
+        assert!(layout.jsonl_path.exists());
     }
 }

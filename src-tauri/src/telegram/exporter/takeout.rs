@@ -5,7 +5,7 @@ use grammers_session::types::{PeerKind, PeerRef};
 use grammers_tl_types as tl;
 use tokio_util::sync::CancellationToken;
 
-use crate::error::{AppError, AppResult, sanitize_error_message};
+use crate::error::{AppError, AppResult};
 
 use super::super::client_factory::{TelegramSessionHandle, run_cancellable};
 use super::{
@@ -176,7 +176,7 @@ impl<'a> HistoryRpcDriver for LiveTelegramDriver<'a> {
                                 .await?;
                             continue;
                         }
-                        return Ok(Err(sanitize_error_message(&err.to_string())));
+                        return Ok(Err(err.to_string()));
                     }
                     return Err(self.handle.map_invocation_error(err));
                 }

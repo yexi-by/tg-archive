@@ -7,7 +7,6 @@
 
 use sha1::{Digest as Sha1Digest, Sha1};
 use sha2::Sha512;
-use zeroize::Zeroize;
 
 use crate::{Error, Result, AUTH_KEY_SIZE};
 
@@ -53,12 +52,6 @@ impl AuthKey {
     /// This is credential material. Never log, serialize, or expose it.
     pub fn as_bytes(&self) -> &[u8; AUTH_KEY_SIZE] {
         &self.data
-    }
-}
-
-impl Drop for AuthKey {
-    fn drop(&mut self) {
-        self.data.zeroize();
     }
 }
 

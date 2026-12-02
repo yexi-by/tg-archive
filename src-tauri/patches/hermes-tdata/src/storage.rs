@@ -6,8 +6,6 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use zeroize::{Zeroize, Zeroizing};
-
 use crate::crypto::{create_local_key, decrypt_local, AuthKey};
 use crate::qdatastream::QDataStream;
 use crate::{Error, Result, AUTH_KEY_SIZE, MAX_ACCOUNTS};
@@ -132,14 +130,6 @@ pub struct KeyData {
     pub version: u32,
 }
 
-impl Drop for KeyData {
-    fn drop(&mut self) {
-        self.salt.zeroize();
-        self.key_encrypted.zeroize();
-        self.info_encrypted.zeroize();
-    }
-}
-
 impl fmt::Debug for KeyData {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("KeyData")
@@ -183,7 +173,7 @@ pub fn decrypt_key_data(key_data: &KeyData, passcode: &[u8]) -> Result<KeyInfo> 
     let passcode_key = create_local_key(&key_data.salt, passcode);
 
     // Decrypt the key_encrypted to get the local key
-    let decrypted_key = Zeroizing::new(decrypt_local(&key_data.key_encrypted, &passcode_key)?);
+    let decrypted_key = decrypt_local(&key_data.key_encrypted, &passcode_key)?;
 
     if decrypted_key.len() < 256 {
         return Err(Error::invalid_format(format!(
@@ -198,7 +188,7 @@ pub fn decrypt_key_data(key_data: &KeyData, passcode: &[u8]) -> Result<KeyInfo> 
     let local_key = AuthKey::from_bytes(local_key_bytes)?;
 
     // Decrypt info to get account indices
-    let decrypted_info = Zeroizing::new(decrypt_local(&key_data.info_encrypted, &local_key)?);
+    let decrypted_info = decrypt_local(&key_data.info_encrypted, &local_key)?;
     let mut info_stream = QDataStream::new(&decrypted_info);
 
     let count_raw = info_stream.read_i32()?;
@@ -257,7 +247,7 @@ pub fn read_mtp_data(
     let encrypted = stream.read_qbytearray()?;
 
     // Decrypt
-    let decrypted = Zeroizing::new(decrypt_local(&encrypted, local_key)?);
+    let decrypted = decrypt_local(&encrypted, local_key)?;
 
     // Parse the decrypted MTP data
     parse_mtp_authorization(&decrypted)
@@ -309,12 +299,6 @@ pub struct MtpData {
     pub dc_id: i32,
     pub user_id: i64,
     pub auth_key: [u8; 256],
-}
-
-impl Drop for MtpData {
-    fn drop(&mut self) {
-        self.auth_key.zeroize();
-    }
 }
 
 impl fmt::Debug for MtpData {

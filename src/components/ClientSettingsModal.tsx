@@ -37,9 +37,6 @@ export function ClientSettingsModal() {
     return null;
   }
 
-  const hasRedactedCredentials =
-    proxyMode === "custom" && customUrl.includes("://***@");
-
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
@@ -174,14 +171,6 @@ export function ClientSettingsModal() {
                   color: "var(--text-primary)",
                 }}
               />
-              {hasRedactedCredentials && (
-                <p
-                  className="text-[11px] leading-snug"
-                  style={{ color: "var(--text-secondary)" }}
-                >
-                  已通过系统 DPAPI 加密保护代理凭据；保持当前值即可沿用原凭据，重新输入完整地址将覆盖更新。
-                </p>
-              )}
             </div>
           )}
 
